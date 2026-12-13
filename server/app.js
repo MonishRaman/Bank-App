@@ -30,7 +30,7 @@ import {
 } from './bankingEngine.js';
 import { CURRENCY_LIST, getCurrencyMeta } from '../shared/currencies.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MODULE_DIR = import.meta.url ? path.dirname(fileURLToPath(import.meta.url)) : process.cwd();
 
 let readyPromise = null;
 export function ensureReady() {
@@ -1170,7 +1170,7 @@ app.get('/api/admin/audit-logs', authenticate, requireRole('admin'), async (req,
 
 // Serve built frontend in local production (skip on Netlify where CDN serves dist/)
 const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
-const distPath = path.join(__dirname, '..', 'dist');
+const distPath = path.join(MODULE_DIR, '..', 'dist');
 if (!isServerless && fs.existsSync(distPath)) {
   app.use(express.static(distPath));
   app.get('/{*splat}', (_req, res) => {

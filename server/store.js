@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT_DIR = path.join(__dirname, '..');
+const MODULE_DIR = import.meta.url ? path.dirname(fileURLToPath(import.meta.url)) : null;
+const ROOT_DIR = MODULE_DIR ? path.join(MODULE_DIR, '..') : process.cwd();
 const IS_SERVERLESS = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
 const SQLITE_PATH = IS_SERVERLESS ? '/tmp/bank.sqlite' : path.join(ROOT_DIR, 'bank.sqlite');
 const SCHEMA_SQL_PATH = fs.existsSync(path.join(ROOT_DIR, 'supabase', 'schema.sql'))
