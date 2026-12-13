@@ -8,7 +8,7 @@
 
 [functions]
   node_bundler = "nft"
-  included_files = ["supabase/**"]
+  included_files = ["supabase/**", "server/**", "shared/**"]
 
 [[redirects]]
   from = "/api/*"
