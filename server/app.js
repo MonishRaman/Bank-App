@@ -168,6 +168,8 @@ app.get('/api/health', async (_req, res) => {
     bank: 'Meridian India Core Bank',
     primaryCurrency: 'INR',
     dbMode: dbStatus.mode,
+    supabaseConfigured: dbStatus.databaseUrlConfigured || (dbStatus.supabaseUrlConfigured && dbStatus.serviceRoleConfigured),
+    dbNote: dbStatus.error || null,
     time: new Date().toISOString()
   });
 });

@@ -282,10 +282,16 @@ export async function initStore() {
     }
   }
 
-  // Local SQLite fallback (dynamic import so serverless runtimes without node:sqlite work cleanly with Supabase)
+  // Local SQLite fallback (load node:sqlite dynamically so esbuild cannot strip the node: prefix)
   let sqliteModule;
   try {
-    sqliteModule = await import('node:sqlite');
+    const builtinSqlite = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('node:sqlite') : null;
+    if (builtinSqlite) {
+      sqliteModule = builtinSqlite;
+    } else {
+      const sqliteSpecifier = ['node', 'sqlite'].join(':');
+      sqliteModule = await import(sqliteSpecifier);
+    }
   } catch (err) {
     throw new Error(
       `Local SQLite fallback requires Node.js 22+ with node:sqlite (current ${process.version}). ` +
