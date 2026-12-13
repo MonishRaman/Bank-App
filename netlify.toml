@@ -7,8 +7,9 @@
   NODE_VERSION = "22"
 
 [functions]
-  node_bundler = "nft"
-  included_files = ["supabase/**", "server/**", "shared/**"]
+  node_bundler = "esbuild"
+  external_node_modules = ["@supabase/supabase-js", "dotenv", "express", "pg", "serverless-http"]
+  included_files = ["supabase/**"]
 
 [[redirects]]
   from = "/api/*"
