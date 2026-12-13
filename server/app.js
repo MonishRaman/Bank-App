@@ -1177,3 +1177,9 @@ if (!isServerless && fs.existsSync(distPath)) {
     res.sendFile(path.join(distPath, 'index.html'));
   });
 }
+
+app.use((err, _req, res, _next) => {
+  console.error('Unhandled API error:', err);
+  if (res.headersSent) return;
+  res.status(500).json({ error: err?.message || 'Internal server error' });
+});

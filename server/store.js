@@ -226,6 +226,7 @@ export async function initStore() {
     try {
       pgPool = new Pool({
         connectionString: DATABASE_URL,
+        connectionTimeoutMillis: 4000,
         ssl: DATABASE_URL.includes('localhost') || DATABASE_URL.includes('127.0.0.1')
           ? false
           : { rejectUnauthorized: false }
@@ -252,10 +253,14 @@ export async function initStore() {
       supabaseClient = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
         auth: { persistSession: false, autoRefreshToken: false }
       });
-      const { error } = await supabaseClient.from('branches').select('id').limit(1);
+      const { error } = await supabaseClient
+        .from('branches')
+        .select('id')
+        .limit(1)
+        .abortSignal(AbortSignal.timeout(4000));
       if (error) {
         const msg = String(error.message || '');
-        if (msg.includes('fetch failed') || msg.includes('ENOTFOUND') || msg.includes('ECONNREFUSED') || msg.includes('ETIMEDOUT')) {
+        if (/fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|AbortError|TimeoutError|aborted|timeout/i.test(msg)) {
           lastConnectionError = `Supabase unreachable (${msg}). Using Local SQLite fallback.`;
           console.warn(lastConnectionError);
           schemaReady = false;
@@ -278,7 +283,16 @@ export async function initStore() {
   }
 
   // Local SQLite fallback (dynamic import so serverless runtimes without node:sqlite work cleanly with Supabase)
-  const { DatabaseSync } = await import('node:sqlite');
+  let sqliteModule;
+  try {
+    sqliteModule = await import('node:sqlite');
+  } catch (err) {
+    throw new Error(
+      `Local SQLite fallback requires Node.js 22+ with node:sqlite (current ${process.version}). ` +
+        `Set AWS_LAMBDA_JS_RUNTIME=nodejs22.x or configure SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY in Netlify Environment Variables. (${err.message})`
+    );
+  }
+  const { DatabaseSync } = sqliteModule;
   sqliteDb = new DatabaseSync(SQLITE_PATH);
   if (fs.existsSync(SQLITE_PATH)) {
     const tables = sqliteDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='branches'").get();
