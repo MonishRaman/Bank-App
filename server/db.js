@@ -1,18 +1,6 @@
-import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = path.join(__dirname, '..', 'bank.sqlite');
-
-export const db = new DatabaseSync(DB_PATH);
-
-// Enable WAL and foreign keys for reliability and concurrency
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
-`);
+import { store, withTransaction } from './store.js';
+import { CURRENCY_LIST, getCurrencyMeta } from '../shared/currencies.js';
 
 export function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -21,7 +9,7 @@ export function hashPassword(password) {
 }
 
 export function verifyPassword(password, storedHash) {
-  const [salt, key] = storedHash.split(':');
+  const [salt, key] = String(storedHash || '').split(':');
   if (!salt || !key) return false;
   const derived = crypto.scryptSync(password, salt, 64);
   const keyBuf = Buffer.from(key, 'hex');
@@ -29,7 +17,6 @@ export function verifyPassword(password, storedHash) {
   return crypto.timingSafeEqual(derived, keyBuf);
 }
 
-// Luhn check digit calculation for realistic account & card numbers
 function computeLuhnCheckDigit(digits) {
   let sum = 0;
   let shouldDouble = true;
@@ -46,41 +33,36 @@ function computeLuhnCheckDigit(digits) {
 }
 
 /**
- * Generates a unique 12-digit bank account number ONCE when an account is created.
- * Format: 10 (Bank Prefix) + 2-digit branch code + 7 random digits + 1 Luhn check digit
+ * Generates a unique 12-digit Indian core bank account number ONCE at creation.
+ * Format: 91 (India Bank Prefix) + 2-digit branch code + 7 random digits + 1 Luhn check digit
  */
-export function generateUniqueAccountNumber(branchCode = '01') {
+export async function generateUniqueAccountNumber(txStore = store, branchCode = '01') {
   const normalizedBranch = String(branchCode).padStart(2, '0').slice(0, 2);
-  const checkStmt = db.prepare('SELECT id FROM accounts WHERE account_number = ?');
-
   for (let attempt = 0; attempt < 25; attempt++) {
     const randNum = crypto.randomInt(1000000, 9999999);
-    const body = `10${normalizedBranch}${randNum}`;
+    const body = `91${normalizedBranch}${randNum}`;
     const checkDigit = computeLuhnCheckDigit(body);
     const candidate = `${body}${checkDigit}`;
-    if (!checkStmt.get(candidate)) {
-      return candidate;
-    }
+    const existing = await txStore.findOne('accounts', { account_number: candidate });
+    if (!existing) return candidate;
   }
-  throw new Error('Unable to generate unique account number after multiple attempts');
+  throw new Error('Unable to generate unique account number');
 }
 
 /**
- * Generates a unique 16-digit Luhn-valid virtual debit card number.
+ * Generates a unique 16-digit Luhn-valid virtual debit card number (RuPay / Visa BIN).
  */
-export function generateUniqueCardNumber() {
-  const checkStmt = db.prepare('SELECT id FROM cards WHERE card_number = ?');
+export async function generateUniqueCardNumber(txStore = store, currency = 'INR') {
+  const bin = currency === 'INR' ? '6521' : '4532'; // 6521 = RuPay BIN, 4532 = Visa Global BIN
   for (let attempt = 0; attempt < 25; attempt++) {
-    // 4532 = Visa-style virtual debit BIN
     const p1 = crypto.randomInt(1000, 9999);
     const p2 = crypto.randomInt(1000, 9999);
     const p3 = crypto.randomInt(100, 999);
-    const body = `4532${p1}${p2}${p3}`;
+    const body = `${bin}${p1}${p2}${p3}`;
     const checkDigit = computeLuhnCheckDigit(body);
     const candidate = `${body}${checkDigit}`;
-    if (!checkStmt.get(candidate)) {
-      return candidate;
-    }
+    const existing = await txStore.findOne('cards', { card_number: candidate });
+    if (!existing) return candidate;
   }
   throw new Error('Unable to generate unique card number');
 }
@@ -91,372 +73,481 @@ export function generateReferenceId(prefix = 'TXN') {
   return `${prefix}-${datePart}-${randPart}`;
 }
 
-export function initSchema() {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS branches (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      code TEXT UNIQUE NOT NULL,
-      name TEXT NOT NULL,
-      routing_number TEXT NOT NULL,
-      swift_code TEXT NOT NULL,
-      city TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      email TEXT UNIQUE NOT NULL,
-      password_hash TEXT NOT NULL,
-      full_name TEXT NOT NULL,
-      phone TEXT,
-      role TEXT NOT NULL CHECK(role IN ('customer', 'bank_teller', 'bank_officer', 'admin')),
-      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
-      kyc_status TEXT NOT NULL DEFAULT 'standard' CHECK(kyc_status IN ('pending', 'standard', 'verified', 'rejected')),
-      dob TEXT,
-      national_id TEXT,
-      address TEXT,
-      branch_id INTEGER REFERENCES branches(id),
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS sessions (
-      token TEXT PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      expires_at TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS accounts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER REFERENCES users(id),
-      branch_id INTEGER REFERENCES branches(id),
-      account_number TEXT UNIQUE NOT NULL,
-      account_type TEXT NOT NULL CHECK(account_type IN ('checking', 'savings', 'business', 'gl_asset', 'gl_liability', 'gl_income', 'gl_expense')),
-      account_name TEXT NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      balance_cents INTEGER NOT NULL DEFAULT 0,
-      available_cents INTEGER NOT NULL DEFAULT 0,
-      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'frozen', 'closed')),
-      daily_limit_cents INTEGER NOT NULL DEFAULT 1000000,
-      is_internal_gl INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS cards (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      account_id INTEGER NOT NULL REFERENCES accounts(id),
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      card_number TEXT UNIQUE NOT NULL,
-      cardholder_name TEXT NOT NULL,
-      expiry TEXT NOT NULL,
-      cvv TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'frozen', 'cancelled')),
-      daily_spend_limit_cents INTEGER NOT NULL DEFAULT 250000,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS transactions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      reference_id TEXT UNIQUE NOT NULL,
-      type TEXT NOT NULL CHECK(type IN ('deposit', 'withdrawal', 'internal_transfer', 'wire_transfer', 'fee', 'interest_payout', 'teller_deposit', 'teller_withdrawal', 'capital_injection')),
-      rail TEXT NOT NULL DEFAULT 'INTERNAL',
-      from_account_id INTEGER REFERENCES accounts(id),
-      to_account_id INTEGER REFERENCES accounts(id),
-      amount_cents INTEGER NOT NULL,
-      fee_cents INTEGER NOT NULL DEFAULT 0,
-      status TEXT NOT NULL CHECK(status IN ('completed', 'pending_review', 'rejected', 'reversed')),
-      description TEXT,
-      initiated_by_user_id INTEGER REFERENCES users(id),
-      reviewed_by_user_id INTEGER REFERENCES users(id),
-      review_note TEXT,
-      created_at TEXT NOT NULL,
-      settled_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS ledger_entries (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      transaction_id INTEGER NOT NULL REFERENCES transactions(id),
-      account_id INTEGER NOT NULL REFERENCES accounts(id),
-      entry_type TEXT NOT NULL CHECK(entry_type IN ('debit', 'credit')),
-      amount_cents INTEGER NOT NULL,
-      balance_after_cents INTEGER NOT NULL,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS beneficiaries (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      nickname TEXT NOT NULL,
-      recipient_name TEXT NOT NULL,
-      account_number TEXT NOT NULL,
-      bank_name TEXT NOT NULL DEFAULT 'Meridian Core Bank',
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS bank_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL,
-      description TEXT,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS audit_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      actor_user_id INTEGER REFERENCES users(id),
-      actor_email TEXT,
-      actor_role TEXT,
-      action TEXT NOT NULL,
-      target_type TEXT,
-      target_id TEXT,
-      details TEXT,
-      created_at TEXT NOT NULL
-    );
-  `);
-}
-
-export function writeAuditLog({ actorUserId = null, actorEmail = 'system', actorRole = 'system', action, targetType = null, targetId = null, details = null }) {
-  db.prepare(`
-    INSERT INTO audit_logs (actor_user_id, actor_email, actor_role, action, target_type, target_id, details, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    actorUserId,
-    actorEmail,
-    actorRole,
-    action,
-    targetType,
-    targetId != null ? String(targetId) : null,
-    details != null ? (typeof details === 'string' ? details : JSON.stringify(details)) : null,
-    new Date().toISOString()
-  );
-}
-
-/**
- * Helper to execute an atomic double-entry ledger transaction.
- * Accounts with type 'gl_asset' or 'gl_expense' increase on DEBIT and decrease on CREDIT.
- * Customer accounts ('checking', 'savings', 'business') and 'gl_liability' / 'gl_income' increase on CREDIT and decrease on DEBIT.
- */
 export function isDebitNormalAccount(accountType) {
   return accountType === 'gl_asset' || accountType === 'gl_expense';
 }
 
-export function postDoubleEntry({ transactionId, debitAccountId, creditAccountId, amountCents, createdAt }) {
-  if (amountCents <= 0) throw new Error('Ledger amount must be positive');
-
-  const getAcc = db.prepare('SELECT * FROM accounts WHERE id = ?');
-  const updateBal = db.prepare('UPDATE accounts SET balance_cents = ?, available_cents = available_cents + ? WHERE id = ?');
-  const insertLedger = db.prepare(`
-    INSERT INTO ledger_entries (transaction_id, account_id, entry_type, amount_cents, balance_after_cents, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
-
-  const debitAcc = getAcc.get(debitAccountId);
-  const creditAcc = getAcc.get(creditAccountId);
-  if (!debitAcc || !creditAcc) throw new Error('Invalid ledger account reference');
-
-  const debitDelta = isDebitNormalAccount(debitAcc.account_type) ? amountCents : -amountCents;
-  const newDebitBal = debitAcc.balance_cents + debitDelta;
-  // Note: for customer holds, available_cents may already have been deducted when pending; caller handles available_cents adjustment or passes normal flow
-  updateBal.run(newDebitBal, debitDelta, debitAcc.id);
-  insertLedger.run(transactionId, debitAcc.id, 'debit', amountCents, newDebitBal, createdAt);
-
-  const creditDelta = isDebitNormalAccount(creditAcc.account_type) ? -amountCents : amountCents;
-  const newCreditBal = creditAcc.balance_cents + creditDelta;
-  updateBal.run(newCreditBal, creditDelta, creditAcc.id);
-  insertLedger.run(transactionId, creditAcc.id, 'credit', amountCents, newCreditBal, createdAt);
+export async function writeAuditLog(
+  txStore = store,
+  { actorUserId = null, actorEmail = 'system', actorRole = 'system', action, targetType = null, targetId = null, details = null }
+) {
+  await txStore.insert('audit_logs', {
+    actor_user_id: actorUserId,
+    actor_email: actorEmail,
+    actor_role: actorRole,
+    action,
+    target_type: targetType,
+    target_id: targetId != null ? String(targetId) : null,
+    details: details != null ? (typeof details === 'string' ? details : JSON.stringify(details)) : null,
+    created_at: new Date().toISOString()
+  });
 }
 
-export function createCustomerAccountRecord({ userId, branchId, accountType, accountName, dailyLimitCents }) {
-  const branch = db.prepare('SELECT * FROM branches WHERE id = ?').get(branchId) ||
-                 db.prepare('SELECT * FROM branches ORDER BY id ASC LIMIT 1').get();
-  const accountNumber = generateUniqueAccountNumber(branch.code);
+export async function postDoubleEntry(txStore, { transactionId, debitAccountId, creditAccountId, amountCents, createdAt }) {
+  if (amountCents <= 0) throw new Error('Ledger amount must be positive');
+
+  const debitAcc = await txStore.findOne('accounts', { id: debitAccountId });
+  const creditAcc = await txStore.findOne('accounts', { id: creditAccountId });
+  if (!debitAcc || !creditAcc) throw new Error('Invalid ledger account reference');
+  if (debitAcc.currency !== creditAcc.currency) {
+    throw new Error(`Currency mismatch in ledger leg: ${debitAcc.currency} vs ${creditAcc.currency}`);
+  }
+
+  const debitDelta = isDebitNormalAccount(debitAcc.account_type) ? amountCents : -amountCents;
+  const newDebitBal = Number(debitAcc.balance_cents) + debitDelta;
+  const newDebitAvail = Number(debitAcc.available_cents) + debitDelta;
+  await txStore.update('accounts', { id: debitAcc.id }, {
+    balance_cents: newDebitBal,
+    available_cents: newDebitAvail
+  });
+  await txStore.insert('ledger_entries', {
+    transaction_id: transactionId,
+    account_id: debitAcc.id,
+    currency: debitAcc.currency,
+    entry_type: 'debit',
+    amount_cents: amountCents,
+    balance_after_cents: newDebitBal,
+    created_at: createdAt
+  });
+
+  const creditDelta = isDebitNormalAccount(creditAcc.account_type) ? -amountCents : amountCents;
+  const newCreditBal = Number(creditAcc.balance_cents) + creditDelta;
+  const newCreditAvail = Number(creditAcc.available_cents) + creditDelta;
+  await txStore.update('accounts', { id: creditAcc.id }, {
+    balance_cents: newCreditBal,
+    available_cents: newCreditAvail
+  });
+  await txStore.insert('ledger_entries', {
+    transaction_id: transactionId,
+    account_id: creditAcc.id,
+    currency: creditAcc.currency,
+    entry_type: 'credit',
+    amount_cents: amountCents,
+    balance_after_cents: newCreditBal,
+    created_at: createdAt
+  });
+}
+
+export async function createCustomerAccountRecord(txStore, { userId, branchId, accountType, accountName, currency = 'INR', dailyLimitCents }) {
+  const validCurrency = getCurrencyMeta(currency).code;
+  let branch = await txStore.findOne('branches', { id: branchId });
+  if (!branch) {
+    const allBranches = await txStore.findMany('branches', {}, { orderBy: 'id', ascending: true, limit: 1 });
+    branch = allBranches[0];
+  }
+  const accountNumber = await generateUniqueAccountNumber(txStore, branch.code);
   const now = new Date().toISOString();
 
-  const res = db.prepare(`
-    INSERT INTO accounts (user_id, branch_id, account_number, account_type, account_name, currency, balance_cents, available_cents, status, daily_limit_cents, is_internal_gl, created_at)
-    VALUES (?, ?, ?, ?, ?, 'USD', 0, 0, 'active', ?, 0, ?)
-  `).run(userId, branch.id, accountNumber, accountType, accountName, dailyLimitCents, now);
+  const account = await txStore.insert('accounts', {
+    user_id: userId,
+    branch_id: branch.id,
+    account_number: accountNumber,
+    account_type: accountType,
+    account_name: accountName,
+    currency: validCurrency,
+    balance_cents: 0,
+    available_cents: 0,
+    status: 'active',
+    daily_limit_cents: dailyLimitCents,
+    is_internal_gl: 0,
+    created_at: now
+  });
 
-  const accountId = Number(res.lastInsertRowid);
-
-  // Issue virtual debit card for checking or business accounts
   let card = null;
-  if (accountType === 'checking' || accountType === 'business') {
-    const user = db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId);
-    const cardNumber = generateUniqueCardNumber();
-    const expYear = String((new Date().getFullYear() + 4) % 100).padStart(2, '0');
+  if (accountType === 'checking' || accountType === 'business' || accountType === 'savings') {
+    const user = await txStore.findOne('users', { id: userId });
+    const cardNumber = await generateUniqueCardNumber(txStore, validCurrency);
+    const expYear = String((new Date().getFullYear() + 5) % 100).padStart(2, '0');
     const expMonth = String(new Date().getMonth() + 1).padStart(2, '0');
     const cvv = String(crypto.randomInt(100, 999));
 
-    const cardRes = db.prepare(`
-      INSERT INTO cards (account_id, user_id, card_number, cardholder_name, expiry, cvv, status, daily_spend_limit_cents, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'active', 250000, ?)
-    `).run(accountId, userId, cardNumber, user.full_name.toUpperCase(), `${expMonth}/${expYear}`, cvv, now);
-
-    card = db.prepare('SELECT * FROM cards WHERE id = ?').get(Number(cardRes.lastInsertRowid));
+    card = await txStore.insert('cards', {
+      account_id: account.id,
+      user_id: userId,
+      card_number: cardNumber,
+      cardholder_name: user.full_name.toUpperCase(),
+      network: validCurrency === 'INR' ? 'RuPay Platinum' : 'Visa Global Multi-Currency',
+      expiry: `${expMonth}/${expYear}`,
+      cvv,
+      status: 'active',
+      daily_spend_limit_cents: validCurrency === 'INR' ? 10000000 : 250000,
+      created_at: now
+    });
   }
 
-  return {
-    account: db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId),
-    card
-  };
+  return { account, card };
 }
 
-export function seedIfEmpty() {
-  const existingUsers = db.prepare('SELECT COUNT(*) AS cnt FROM users').get();
-  if (existingUsers.cnt > 0) return;
+export async function ensureFxClearingAccount(txStore, currency) {
+  const code = getCurrencyMeta(currency).code;
+  const glNum = `GL-FX-${code}`;
+  let existing = await txStore.findOne('accounts', { account_number: glNum, is_internal_gl: 1 });
+  if (!existing) {
+    existing = await txStore.insert('accounts', {
+      user_id: null,
+      branch_id: 1,
+      account_number: glNum,
+      account_type: 'gl_asset',
+      account_name: `FX Settlement Position (${code})`,
+      currency: code,
+      balance_cents: 0,
+      available_cents: 0,
+      status: 'active',
+      daily_limit_cents: 999999999999,
+      is_internal_gl: 1,
+      created_at: new Date().toISOString()
+    });
+  }
+  return existing;
+}
+
+export async function ensureCurrencyClearingAndVault(txStore, currency) {
+  const code = getCurrencyMeta(currency).code;
+  const clearingNum = code === 'INR' ? 'GL-EXT-CLEARING' : `GL-EXT-CLEARING-${code}`;
+  let acc = await txStore.findOne('accounts', { account_number: clearingNum, is_internal_gl: 1 });
+  if (!acc) {
+    acc = await txStore.insert('accounts', {
+      user_id: null,
+      branch_id: 1,
+      account_number: clearingNum,
+      account_type: 'gl_asset',
+      account_name: `External Settlement Clearing (${code})`,
+      currency: code,
+      balance_cents: 0,
+      available_cents: 0,
+      status: 'active',
+      daily_limit_cents: 999999999999,
+      is_internal_gl: 1,
+      created_at: new Date().toISOString()
+    });
+  }
+  return acc;
+}
+
+export async function seedIfEmpty() {
+  try {
+    const userCount = await store.count('users');
+    if (userCount > 0) return;
+  } catch (err) {
+    // Table may not exist yet in Supabase before schema.sql is run
+    console.warn('Skipping seed check:', err.message);
+    return;
+  }
 
   const now = new Date().toISOString();
   const hoursAgo = (h) => new Date(Date.now() - h * 3600 * 1000).toISOString();
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    // 1. Seed Branches
-    const insertBranch = db.prepare(`
-      INSERT INTO branches (code, name, routing_number, swift_code, city, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    insertBranch.run('01', 'Meridian HQ Main Branch', '021000021', 'MRIDUS33NYC', 'New York, NY', now);
-    insertBranch.run('02', 'West Coast Financial Hub', '121000358', 'MRIDUS33SFO', 'San Francisco, CA', now);
-    insertBranch.run('03', 'Midwest Commercial Center', '071000013', 'MRIDUS33CHI', 'Chicago, IL', now);
+  await withTransaction(async (tx) => {
+    // 1. Seed Indian Branches
+    const b1 = await tx.insert('branches', {
+      code: '01',
+      name: 'Mumbai Fort HQ Branch',
+      ifsc_code: 'MRID0000001',
+      routing_number: 'MRID0000001',
+      swift_code: 'MRIDINBBMUM',
+      city: 'Mumbai, MH',
+      created_at: now
+    });
+    const b2 = await tx.insert('branches', {
+      code: '02',
+      name: 'Bengaluru Tech Hub Branch',
+      ifsc_code: 'MRID0000002',
+      routing_number: 'MRID0000002',
+      swift_code: 'MRIDINBBBLR',
+      city: 'Bengaluru, KA',
+      created_at: now
+    });
+    const b3 = await tx.insert('branches', {
+      code: '03',
+      name: 'New Delhi Connaught Place',
+      ifsc_code: 'MRID0000003',
+      routing_number: 'MRID0000003',
+      swift_code: 'MRIDINBBDEL',
+      city: 'New Delhi, DL',
+      created_at: now
+    });
 
-    // 2. Seed Bank Settings
-    const insertSetting = db.prepare(`
-      INSERT INTO bank_settings (key, value, description, updated_at)
-      VALUES (?, ?, ?, ?)
-    `);
-    insertSetting.run('default_daily_limit_cents', '1000000', 'Default daily transfer limit for Standard KYC customers ($10,000)', now);
-    insertSetting.run('verified_daily_limit_cents', '10000000', 'Daily transfer limit for Verified KYC customers ($100,000)', now);
-    insertSetting.run('high_value_threshold_cents', '2500000', 'Transfers at or above this amount require Bank Officer approval ($25,000)', now);
-    insertSetting.run('wire_fee_cents', '1500', 'Flat fee charged for external/priority wire transfers ($15.00)', now);
-    insertSetting.run('savings_apy_bps', '425', 'Annual Percentage Yield for Savings accounts in basis points (4.25% APY)', now);
-    insertSetting.run('allow_registrations', 'true', 'Allow self-service customer account registration', now);
+    // 2. Seed Bank Settings (INR Paise based!)
+    const settings = [
+      ['primary_currency', 'INR', 'Primary core banking currency (Indian Rupee)'],
+      ['default_daily_limit_cents', '10000000', 'Default daily transfer limit in INR paise (₹1,00,000)'],
+      ['verified_daily_limit_cents', '250000000', 'Verified KYC daily transfer limit in INR paise (₹25,00,000)'],
+      ['high_value_threshold_cents', '20000000', 'Transfers >= ₹2,00,000 (RTGS tier) require Officer approval'],
+      ['wire_fee_cents', '2500', 'RTGS / Priority Wire fee in INR paise (₹25.00)'],
+      ['savings_apy_bps', '450', 'Savings annual interest rate in basis points (4.50% p.a.)'],
+      ['allow_registrations', 'true', 'Allow online customer self-registration']
+    ];
+    for (const [key, value, description] of settings) {
+      await tx.insert('bank_settings', { key, value, description, updated_at: now }, { returning: false });
+    }
 
-    // 3. Seed Internal Bank General Ledger (GL) Accounts
-    const insertGL = db.prepare(`
-      INSERT INTO accounts (user_id, branch_id, account_number, account_type, account_name, currency, balance_cents, available_cents, status, daily_limit_cents, is_internal_gl, created_at)
-      VALUES (NULL, 1, ?, ?, ?, 'USD', 0, 0, 'active', 999999999999, 1, ?)
-    `);
-    const vaultId = Number(insertGL.run('GL-CASH-VAULT', 'gl_asset', 'Bank Cash & Reserve Vault', now).lastInsertRowid);
-    const clearingId = Number(insertGL.run('GL-EXT-CLEARING', 'gl_asset', 'External ACH & Card Settlement Clearing', now).lastInsertRowid);
-    const equityId = Number(insertGL.run('GL-BANK-CAPITAL', 'gl_liability', 'Bank Paid-In Reserve Capital', now).lastInsertRowid);
-    const feeIncomeId = Number(insertGL.run('GL-FEE-INCOME', 'gl_income', 'Wire & Service Fee Revenue', now).lastInsertRowid);
-    const interestExpId = Number(insertGL.run('GL-INT-EXPENSE', 'gl_expense', 'Customer Savings Interest Expense', now).lastInsertRowid);
+    // 3. Seed FX Rates
+    for (const cur of CURRENCY_LIST) {
+      await tx.insert('fx_rates', {
+        currency_code: cur.code,
+        rate_to_inr: cur.defaultRateToInr,
+        updated_at: now
+      }, { returning: false });
+    }
 
-    // 4. Seed Users (Admin, Bank Officer, Bank Teller, 3 Customers)
-    const insertUser = db.prepare(`
-      INSERT INTO users (email, password_hash, full_name, phone, role, status, kyc_status, dob, national_id, address, branch_id, created_at)
-      VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
-    `);
+    // 4. Seed Core Internal GL Accounts (INR Primary + FX Clearing positions)
+    const createGL = (num, type, name, currency = 'INR') =>
+      tx.insert('accounts', {
+        user_id: null,
+        branch_id: b1.id,
+        account_number: num,
+        account_type: type,
+        account_name: name,
+        currency,
+        balance_cents: 0,
+        available_cents: 0,
+        status: 'active',
+        daily_limit_cents: 999999999999,
+        is_internal_gl: 1,
+        created_at: now
+      });
 
-    const adminId = Number(insertUser.run(
-      'admin@meridianbank.com', hashPassword('Admin@123'), 'Marcus Vance', '+1-212-555-0100',
-      'admin', 'verified', '1982-04-12', 'EMP-ADM-001', '100 Wall Street, New York, NY', 1, now
-    ).lastInsertRowid);
+    const vaultAcc = await createGL('GL-CASH-VAULT', 'gl_asset', 'RBI & Branch Cash Vault (INR)', 'INR');
+    const clearingAcc = await createGL('GL-EXT-CLEARING', 'gl_asset', 'NPCI / UPI / IMPS Clearing (INR)', 'INR');
+    const equityAcc = await createGL('GL-BANK-CAPITAL', 'gl_liability', 'Bank Paid-In Reserve Capital (INR)', 'INR');
+    const feeIncomeAcc = await createGL('GL-FEE-INCOME', 'gl_income', 'RTGS / FX Fee Revenue (INR)', 'INR');
+    await createGL('GL-INT-EXPENSE', 'gl_expense', 'Savings Interest Expense (INR)', 'INR');
 
-    const officerId = Number(insertUser.run(
-      'officer@meridianbank.com', hashPassword('Bank@123'), 'Elena Rostova', '+1-212-555-0142',
-      'bank_officer', 'verified', '1988-09-21', 'EMP-OFC-014', '100 Wall Street, New York, NY', 1, now
-    ).lastInsertRowid);
+    for (const cur of CURRENCY_LIST) {
+      await ensureFxClearingAccount(tx, cur.code);
+    }
 
-    const tellerId = Number(insertUser.run(
-      'teller@meridianbank.com', hashPassword('Bank@123'), 'David Chen', '+1-415-555-0199',
-      'bank_teller', 'verified', '1993-11-03', 'EMP-TLR-027', '555 California St, San Francisco, CA', 2, now
-    ).lastInsertRowid);
+    // 5. Seed Users (Admin, Bank Officer, Bank Teller, 3 Indian Customers)
+    const admin = await tx.insert('users', {
+      email: 'admin@meridianbank.in',
+      password_hash: hashPassword('Admin@123'),
+      full_name: 'Rajeshwari Iyer',
+      phone: '+91-98201-00100',
+      role: 'admin',
+      status: 'active',
+      kyc_status: 'verified',
+      dob: '1980-03-14',
+      national_id: 'XXXX-XXXX-0100',
+      pan_number: 'ABCDE0100A',
+      address: 'Nariman Point, Mumbai, MH',
+      preferred_currency: 'INR',
+      branch_id: b1.id,
+      created_at: now
+    });
 
-    const aliceId = Number(insertUser.run(
-      'alice@example.com', hashPassword('Customer@123'), 'Alice Morgan', '+1-212-555-0177',
-      'customer', 'verified', '1991-06-15', 'XXX-XX-4821', '420 Lexington Ave, Apt 8B, New York, NY', 1, hoursAgo(120)
-    ).lastInsertRowid);
+    const officer = await tx.insert('users', {
+      email: 'officer@meridianbank.in',
+      password_hash: hashPassword('Bank@123'),
+      full_name: 'Ananya Deshmukh',
+      phone: '+91-98201-00142',
+      role: 'bank_officer',
+      status: 'active',
+      kyc_status: 'verified',
+      dob: '1987-08-22',
+      national_id: 'XXXX-XXXX-0142',
+      pan_number: 'FGHIJ0142B',
+      address: 'Fort, Mumbai, MH',
+      preferred_currency: 'INR',
+      branch_id: b1.id,
+      created_at: now
+    });
 
-    const bobId = Number(insertUser.run(
-      'bob@example.com', hashPassword('Customer@123'), 'Bob Castellano', '+1-415-555-0134',
-      'customer', 'standard', '1986-02-28', 'XXX-XX-9104', '742 Market St, San Francisco, CA', 2, hoursAgo(96)
-    ).lastInsertRowid);
+    const teller = await tx.insert('users', {
+      email: 'teller@meridianbank.in',
+      password_hash: hashPassword('Bank@123'),
+      full_name: 'Karthik Rao',
+      phone: '+91-98450-00199',
+      role: 'bank_teller',
+      status: 'active',
+      kyc_status: 'verified',
+      dob: '1993-11-05',
+      national_id: 'XXXX-XXXX-0199',
+      pan_number: 'KLMNO0199C',
+      address: 'MG Road, Bengaluru, KA',
+      preferred_currency: 'INR',
+      branch_id: b2.id,
+      created_at: now
+    });
 
-    const claraId = Number(insertUser.run(
-      'clara@example.com', hashPassword('Customer@123'), 'Clara Okafor', '+1-312-555-0166',
-      'customer', 'verified', '1995-12-08', 'XXX-XX-3379', '233 S Wacker Dr, Chicago, IL', 3, hoursAgo(72)
-    ).lastInsertRowid);
+    const aarav = await tx.insert('users', {
+      email: 'aarav@example.in',
+      password_hash: hashPassword('Customer@123'),
+      full_name: 'Aarav Sharma',
+      phone: '+91-98111-44210',
+      role: 'customer',
+      status: 'active',
+      kyc_status: 'verified',
+      dob: '1992-06-18',
+      national_id: 'XXXX-XXXX-4821',
+      pan_number: 'BXZPS4821K',
+      address: 'Bandra West, Mumbai, MH',
+      preferred_currency: 'INR',
+      branch_id: b1.id,
+      created_at: hoursAgo(120)
+    });
 
-    // 5. Initial Bank Capitalization ($50,000,000.00 into GL-CASH-VAULT from GL-BANK-CAPITAL)
-    const capTxn = Number(db.prepare(`
-      INSERT INTO transactions (reference_id, type, rail, from_account_id, to_account_id, amount_cents, fee_cents, status, description, initiated_by_user_id, created_at, settled_at)
-      VALUES (?, 'capital_injection', 'INTERNAL', ?, ?, ?, 0, 'completed', 'Initial Core Bank Reserve Capitalization', ?, ?, ?)
-    `).run(generateReferenceId('CAP'), equityId, vaultId, 5000000000, adminId, hoursAgo(150), hoursAgo(150)).lastInsertRowid);
-    postDoubleEntry({ transactionId: capTxn, debitAccountId: vaultId, creditAccountId: equityId, amountCents: 5000000000, createdAt: hoursAgo(150) });
+    const vikram = await tx.insert('users', {
+      email: 'vikram@example.in',
+      password_hash: hashPassword('Customer@123'),
+      full_name: 'Vikram Mehta',
+      phone: '+91-98452-77890',
+      role: 'customer',
+      status: 'active',
+      kyc_status: 'standard',
+      dob: '1989-02-25',
+      national_id: 'XXXX-XXXX-9104',
+      pan_number: 'DFGPM9104Q',
+      address: 'Indiranagar, Bengaluru, KA',
+      preferred_currency: 'INR',
+      branch_id: b2.id,
+      created_at: hoursAgo(96)
+    });
 
-    // 6. Create Customer Accounts with Unique Account Numbers
-    const aliceChecking = createCustomerAccountRecord({ userId: aliceId, branchId: 1, accountType: 'checking', accountName: 'Everyday Checking', dailyLimitCents: 10000000 }).account;
-    const aliceSavings = createCustomerAccountRecord({ userId: aliceId, branchId: 1, accountType: 'savings', accountName: 'High-Yield Savings', dailyLimitCents: 10000000 }).account;
-    const bobChecking = createCustomerAccountRecord({ userId: bobId, branchId: 2, accountType: 'checking', accountName: 'Personal Checking', dailyLimitCents: 1000000 }).account;
-    const claraBusiness = createCustomerAccountRecord({ userId: claraId, branchId: 3, accountType: 'business', accountName: 'Okafor Studio Business', dailyLimitCents: 10000000 }).account;
+    const priya = await tx.insert('users', {
+      email: 'priya@example.in',
+      password_hash: hashPassword('Customer@123'),
+      full_name: 'Priya Nair',
+      phone: '+91-98104-66231',
+      role: 'customer',
+      status: 'active',
+      kyc_status: 'verified',
+      dob: '1994-12-09',
+      national_id: 'XXXX-XXXX-3379',
+      pan_number: 'HJLPN3379M',
+      address: 'Connaught Place, New Delhi, DL',
+      preferred_currency: 'INR',
+      branch_id: b3.id,
+      created_at: hoursAgo(72)
+    });
 
-    // 7. Seed Realistic Transactions via Double-Entry Engine
-    const seedTxn = ({ type, rail, fromId, toId, amountCents, feeCents = 0, status = 'completed', desc, actorId, time }) => {
-      const ref = generateReferenceId('TXN');
-      const res = db.prepare(`
-        INSERT INTO transactions (reference_id, type, rail, from_account_id, to_account_id, amount_cents, fee_cents, status, description, initiated_by_user_id, created_at, settled_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(ref, type, rail, fromId, toId, amountCents, feeCents, status, desc, actorId, time, status === 'completed' ? time : null);
-      const txnId = Number(res.lastInsertRowid);
+    // 6. Capitalize Bank Vault with ₹50,00,00,000.00 (50 Crore INR = 50000000000 paise)
+    const capTxn = await tx.insert('transactions', {
+      reference_id: generateReferenceId('CAP'),
+      type: 'capital_injection',
+      rail: 'RBI_CORE',
+      from_account_id: equityAcc.id,
+      to_account_id: vaultAcc.id,
+      currency: 'INR',
+      amount_cents: 50000000000,
+      target_currency: 'INR',
+      target_amount_cents: 50000000000,
+      fx_rate: 1.0,
+      fee_cents: 0,
+      status: 'completed',
+      description: 'Initial RBI & Meridian Reserve Capitalization (₹50 Cr)',
+      initiated_by_user_id: admin.id,
+      created_at: hoursAgo(150),
+      settled_at: hoursAgo(150)
+    });
+    await postDoubleEntry(tx, {
+      transactionId: capTxn.id,
+      debitAccountId: vaultAcc.id,
+      creditAccountId: equityAcc.id,
+      amountCents: 50000000000,
+      createdAt: hoursAgo(150)
+    });
 
+    // 7. Create Customer Accounts (INR primary + Global USD account for Aarav)
+    const aaravSavings = (await createCustomerAccountRecord(tx, {
+      userId: aarav.id, branchId: b1.id, accountType: 'savings', accountName: 'Primary Savings (INR)', currency: 'INR', dailyLimitCents: 250000000
+    })).account;
+    const aaravReserve = (await createCustomerAccountRecord(tx, {
+      userId: aarav.id, branchId: b1.id, accountType: 'savings', accountName: 'Wealth Reserve (INR)', currency: 'INR', dailyLimitCents: 250000000
+    })).account;
+    const aaravUsd = (await createCustomerAccountRecord(tx, {
+      userId: aarav.id, branchId: b1.id, accountType: 'checking', accountName: 'Global Multi-Currency (USD)', currency: 'USD', dailyLimitCents: 2500000
+    })).account;
+    const vikramSavings = (await createCustomerAccountRecord(tx, {
+      userId: vikram.id, branchId: b2.id, accountType: 'savings', accountName: 'Personal Savings (INR)', currency: 'INR', dailyLimitCents: 10000000
+    })).account;
+    const priyaBusiness = (await createCustomerAccountRecord(tx, {
+      userId: priya.id, branchId: b3.id, accountType: 'business', accountName: 'Nair Exports Current (INR)', currency: 'INR', dailyLimitCents: 250000000
+    })).account;
+
+    const seedTxn = async ({ type, rail, fromId, toId, currency = 'INR', amountCents, feeCents = 0, status = 'completed', desc, actorId, time }) => {
+      const txn = await tx.insert('transactions', {
+        reference_id: generateReferenceId('TXN'),
+        type,
+        rail,
+        from_account_id: fromId,
+        to_account_id: toId,
+        currency,
+        amount_cents: amountCents,
+        target_currency: currency,
+        target_amount_cents: amountCents,
+        fx_rate: 1.0,
+        fee_cents: feeCents,
+        status,
+        description: desc,
+        initiated_by_user_id: actorId,
+        created_at: time,
+        settled_at: status === 'completed' ? time : null
+      });
       if (status === 'completed') {
-        postDoubleEntry({ transactionId: txnId, debitAccountId: fromId, creditAccountId: toId, amountCents, createdAt: time });
+        await postDoubleEntry(tx, { transactionId: txn.id, debitAccountId: fromId, creditAccountId: toId, amountCents, createdAt: time });
         if (feeCents > 0) {
-          postDoubleEntry({ transactionId: txnId, debitAccountId: fromId, creditAccountId: feeIncomeId, amountCents: feeCents, createdAt: time });
+          await postDoubleEntry(tx, { transactionId: txn.id, debitAccountId: fromId, creditAccountId: feeIncomeAcc.id, amountCents: feeCents, createdAt: time });
         }
       } else if (status === 'pending_review') {
-        // Place hold on available balance
-        db.prepare('UPDATE accounts SET available_cents = available_cents - ? WHERE id = ?').run(amountCents + feeCents, fromId);
+        const curFrom = await tx.findOne('accounts', { id: fromId });
+        await tx.update('accounts', { id: fromId }, { available_cents: Number(curFrom.available_cents) - (amountCents + feeCents) });
       }
-      return txnId;
+      return txn;
     };
 
-    // Alice deposits $18,500 via ACH & $35,000 cash at branch
-    seedTxn({ type: 'deposit', rail: 'ACH', fromId: clearingId, toId: aliceChecking.id, amountCents: 1850000, desc: 'Payroll Direct Deposit - Meridian Tech', actorId: aliceId, time: hoursAgo(90) });
-    seedTxn({ type: 'teller_deposit', rail: 'CASH_TELLER', fromId: vaultId, toId: aliceSavings.id, amountCents: 3500000, desc: 'Branch Cash Deposit (Teller: David Chen)', actorId: tellerId, time: hoursAgo(80) });
+    const usdClearing = await ensureCurrencyClearingAndVault(tx, 'USD');
 
-    // Bob deposits $6,200
-    seedTxn({ type: 'deposit', rail: 'CARD', fromId: clearingId, toId: bobChecking.id, amountCents: 620000, desc: 'Instant Debit Card Top-Up', actorId: bobId, time: hoursAgo(70) });
+    // Deposits & Transfers
+    await seedTxn({ type: 'deposit', rail: 'UPI', fromId: clearingAcc.id, toId: aaravSavings.id, amountCents: 22500000, desc: 'Salary Credit via NEFT - Infosys Payroll', actorId: aarav.id, time: hoursAgo(90) });
+    await seedTxn({ type: 'teller_deposit', rail: 'CASH_TELLER', fromId: vaultAcc.id, toId: aaravReserve.id, amountCents: 125000000, desc: 'Branch Cash Deposit (Mumbai HQ)', actorId: teller.id, time: hoursAgo(80) });
+    await seedTxn({ type: 'deposit', rail: 'SWIFT', fromId: usdClearing.id, toId: aaravUsd.id, currency: 'USD', amountCents: 240000, desc: 'International Consulting Payout ($2,400)', actorId: aarav.id, time: hoursAgo(75) });
+    await seedTxn({ type: 'deposit', rail: 'UPI', fromId: clearingAcc.id, toId: vikramSavings.id, amountCents: 6200000, desc: 'UPI Instant Top-Up (BHIM)', actorId: vikram.id, time: hoursAgo(70) });
+    await seedTxn({ type: 'deposit', rail: 'RTGS', fromId: clearingAcc.id, toId: priyaBusiness.id, amountCents: 245000000, desc: 'Export Invoice #EXP-209 Settlement', actorId: priya.id, time: hoursAgo(60) });
+    await seedTxn({ type: 'internal_transfer', rail: 'IMPS', fromId: aaravSavings.id, toId: vikramSavings.id, amountCents: 1850000, desc: 'Bengaluru Trip Split via IMPS', actorId: aarav.id, time: hoursAgo(40) });
+    await seedTxn({ type: 'wire_transfer', rail: 'RTGS', fromId: priyaBusiness.id, toId: aaravSavings.id, amountCents: 4500000, feeCents: 2500, desc: 'Design Retainer Payment (RTGS)', actorId: priya.id, time: hoursAgo(24) });
+    // Pending high-value RTGS >= ₹2,00,000
+    await seedTxn({ type: 'wire_transfer', rail: 'RTGS', fromId: priyaBusiness.id, toId: aaravSavings.id, amountCents: 35000000, feeCents: 2500, status: 'pending_review', desc: 'Q4 Cloud Infrastructure Settlement (Requires Officer Approval)', actorId: priya.id, time: hoursAgo(2) });
 
-    // Clara deposits $64,000 into Business account
-    seedTxn({ type: 'deposit', rail: 'ACH', fromId: clearingId, toId: claraBusiness.id, amountCents: 6400000, desc: 'Client Retainer Settlement #INV-409', actorId: claraId, time: hoursAgo(60) });
+    // Beneficiaries
+    await tx.insert('beneficiaries', {
+      user_id: aarav.id,
+      nickname: 'Vikram Bengaluru',
+      recipient_name: 'Vikram Mehta',
+      account_number: vikramSavings.account_number,
+      ifsc_code: b2.ifsc_code,
+      bank_name: 'Meridian India Core Bank',
+      created_at: hoursAgo(35)
+    });
+    await tx.insert('beneficiaries', {
+      user_id: priya.id,
+      nickname: 'Aarav Mumbai',
+      recipient_name: 'Aarav Sharma',
+      account_number: aaravSavings.account_number,
+      ifsc_code: b1.ifsc_code,
+      bank_name: 'Meridian India Core Bank',
+      created_at: hoursAgo(20)
+    });
 
-    // Alice transfers $2,450 to Bob
-    seedTxn({ type: 'internal_transfer', rail: 'INTERNAL', fromId: aliceChecking.id, toId: bobChecking.id, amountCents: 245000, desc: 'Shared NYC Summit Expenses', actorId: aliceId, time: hoursAgo(40) });
+    await writeAuditLog(tx, {
+      actorUserId: admin.id,
+      actorEmail: admin.email,
+      actorRole: 'admin',
+      action: 'SYSTEM_INITIALIZED',
+      targetType: 'system',
+      targetId: 'INR_CORE',
+      details: 'Initialized Meridian India Core Bank (INR primary + Multi-Currency FX) with ₹50,00,00,000 reserve'
+    });
 
-    // Clara sends priority wire $4,800 to Alice ($15 fee)
-    seedTxn({ type: 'wire_transfer', rail: 'WIRE', fromId: claraBusiness.id, toId: aliceChecking.id, amountCents: 480000, feeCents: 1500, desc: 'Design Consulting Milestone Payment', actorId: claraId, time: hoursAgo(24) });
-
-    // Alice transfers $5,000 from Checking to own Savings
-    seedTxn({ type: 'internal_transfer', rail: 'INTERNAL', fromId: aliceChecking.id, toId: aliceSavings.id, amountCents: 500000, desc: 'Monthly Savings Sweep', actorId: aliceId, time: hoursAgo(12) });
-
-    // Clara initiates a high-value $28,000 transfer to Alice (pending Bank Officer review!)
-    seedTxn({ type: 'wire_transfer', rail: 'WIRE', fromId: claraBusiness.id, toId: aliceChecking.id, amountCents: 2800000, feeCents: 1500, status: 'pending_review', desc: 'Q4 Software Licensing Settlement (Requires Officer Approval)', actorId: claraId, time: hoursAgo(2) });
-
-    // 8. Seed Saved Beneficiaries
-    db.prepare(`
-      INSERT INTO beneficiaries (user_id, nickname, recipient_name, account_number, bank_name, created_at)
-      VALUES (?, ?, ?, ?, 'Meridian Core Bank', ?)
-    `).run(aliceId, 'Bob Checking', 'Bob Castellano', bobChecking.account_number, hoursAgo(35));
-
-    db.prepare(`
-      INSERT INTO beneficiaries (user_id, nickname, recipient_name, account_number, bank_name, created_at)
-      VALUES (?, ?, ?, ?, 'Meridian Core Bank', ?)
-    `).run(claraId, 'Alice Morgan', 'Alice Morgan', aliceChecking.account_number, hoursAgo(20));
-
-    // 9. Seed Audit Logs
-    writeAuditLog({ actorUserId: adminId, actorEmail: 'admin@meridianbank.com', actorRole: 'admin', action: 'SYSTEM_INITIALIZED', targetType: 'system', targetId: 'core', details: 'Core banking ledger initialized with $50,000,000 vault reserve' });
-    writeAuditLog({ actorUserId: tellerId, actorEmail: 'teller@meridianbank.com', actorRole: 'bank_teller', action: 'TELLER_DEPOSIT', targetType: 'account', targetId: aliceSavings.account_number, details: 'Processed $35,000.00 branch cash deposit for Alice Morgan' });
-    writeAuditLog({ actorUserId: claraId, actorEmail: 'clara@example.com', actorRole: 'customer', action: 'HIGH_VALUE_TRANSFER_FLAGGED', targetType: 'account', targetId: claraBusiness.account_number, details: '$28,000.00 transfer queued for Bank Officer compliance review' });
-
-    // Unused variable guard
-    void officerId;
-    void interestExpId;
-
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+    void officer;
+  });
 }

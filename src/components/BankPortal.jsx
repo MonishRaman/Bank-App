@@ -11,9 +11,25 @@ import {
   ShieldAlert,
   Clock
 } from 'lucide-react';
-import { apiFetch, formatAccountNumber, formatCurrency, formatDateTime } from '../api';
+import {
+  apiFetch,
+  CURRENCY_LIST,
+  convertMinor,
+  formatAccountNumber,
+  formatCurrency,
+  formatDateTime,
+  toMinorUnits
+} from '../api';
 
-export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceipt, onBadgeUpdate }) {
+export default function BankPortal({
+  user,
+  activeTab,
+  setActiveTab,
+  onOpenReceipt,
+  onBadgeUpdate,
+  displayCurrency = 'INR',
+  numberSystem = 'indian'
+}) {
   const [overview, setOverview] = useState(null);
   const [customers, setCustomers] = useState([]);
   const [branches, setBranches] = useState([]);
@@ -25,7 +41,7 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
   // Teller Cash Operation
   const [tellerAccNum, setTellerAccNum] = useState('');
   const [tellerOp, setTellerOp] = useState('deposit');
-  const [tellerAmount, setTellerAmount] = useState('1000');
+  const [tellerAmount, setTellerAmount] = useState('5000');
   const [tellerDesc, setTellerDesc] = useState('');
   const [tellerLookup, setTellerLookup] = useState(null);
 
@@ -34,15 +50,15 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
     fullName: '',
     email: '',
     phone: '',
+    panNumber: '',
     branchId: '1',
-    accountType: 'checking',
+    accountType: 'savings',
+    currency: 'INR',
     kycStatus: 'verified',
-    initialCash: '500'
+    initialCash: '10000'
   });
 
-  // Review note map
   const [reviewNotes, setReviewNotes] = useState({});
-
   const isOfficerOrAdmin = user.role === 'bank_officer' || user.role === 'admin';
 
   async function loadBankData(q = searchQ) {
@@ -82,7 +98,8 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
   async function handleTellerSubmit(e) {
     e.preventDefault();
     setBanner({ type: '', text: '' });
-    const cents = Math.round(Number(tellerAmount) * 100);
+    const targetCur = tellerLookup?.currency || 'INR';
+    const cents = toMinorUnits(Number(tellerAmount), targetCur);
     if (!Number.isFinite(cents) || cents <= 0) {
       setBanner({ type: 'error', text: 'Enter a valid positive cash amount.' });
       return;
@@ -100,7 +117,7 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
       });
       setBanner({
         type: 'success',
-        text: `Teller ${tellerOp} of ${formatCurrency(cents)} settled! Ref: ${res.transaction.reference_id}`
+        text: `Teller ${tellerOp} of ${formatCurrency(cents, targetCur, numberSystem)} settled! Ref: ${res.transaction.reference_id}`
       });
       setTellerDesc('');
       await loadBankData();
@@ -117,7 +134,9 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
     setBanner({ type: '', text: '' });
     setSubmitting(true);
     try {
-      const cashCents = Math.round((Number(onboardForm.initialCash) || 0) * 100);
+      const cashCents = onboardForm.initialCash
+        ? toMinorUnits(Number(onboardForm.initialCash), onboardForm.currency)
+        : 0;
       const res = await apiFetch('/api/bank/customers', {
         method: 'POST',
         body: JSON.stringify({
@@ -128,16 +147,18 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
       });
       setBanner({
         type: 'success',
-        text: `Onboarded ${res.customer.full_name}! Unique Account Number: ${formatAccountNumber(res.account.account_number)} (Balance: ${formatCurrency(res.account.balance_cents)})`
+        text: `Onboarded ${res.customer.full_name}! Unique Account: ${formatAccountNumber(res.account.account_number)} [${res.account.currency}] (Balance: ${formatCurrency(res.account.balance_cents, res.account.currency, numberSystem)})`
       });
       setOnboardForm({
         fullName: '',
         email: '',
         phone: '',
+        panNumber: '',
         branchId: '1',
-        accountType: 'checking',
+        accountType: 'savings',
+        currency: 'INR',
         kycStatus: 'verified',
-        initialCash: '500'
+        initialCash: '10000'
       });
       await loadBankData();
     } catch (err) {
@@ -152,10 +173,7 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
     try {
       const res = await apiFetch(`/api/bank/transactions/${txnId}/review`, {
         method: 'POST',
-        body: JSON.stringify({
-          decision,
-          note: reviewNotes[txnId] || ''
-        })
+        body: JSON.stringify({ decision, note: reviewNotes[txnId] || '' })
       });
       setBanner({
         type: decision === 'approve' ? 'success' : 'warn',
@@ -199,10 +217,14 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
     return <div style={{ color: 'var(--text-muted)' }}>Loading Bank Operations console...</div>;
   }
 
+  const rates = overview.ratesToInr || {};
   const glByNum = Object.fromEntries(overview.glAccounts.map((g) => [g.account_number, g]));
-  const vaultCash = glByNum['GL-CASH-VAULT']?.balance_cents || 0;
-  const feeRevenue = glByNum['GL-FEE-INCOME']?.balance_cents || 0;
-  const extClearing = glByNum['GL-EXT-CLEARING']?.balance_cents || 0;
+  const vaultCashInr = glByNum['GL-CASH-VAULT']?.balance_cents || 0;
+  const feeRevenueInr = glByNum['GL-FEE-INCOME']?.balance_cents || 0;
+  const extClearingInr = glByNum['GL-EXT-CLEARING']?.balance_cents || 0;
+
+  const showConverted = (inrPaise) =>
+    formatCurrency(convertMinor(inrPaise, 'INR', displayCurrency, rates), displayCurrency, numberSystem);
 
   return (
     <div>
@@ -217,28 +239,28 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
         <>
           <div className="kpi-grid">
             <div className="kpi-card">
-              <div className="kpi-label">Bank Vault Cash (GL Asset)</div>
-              <div className="kpi-value mono">{formatCurrency(vaultCash)}</div>
-              <div className="kpi-meta">Physical & Reserve Cash (<span className="mono">GL-CASH-VAULT</span>)</div>
+              <div className="kpi-label">RBI & Branch Vault Cash ({displayCurrency})</div>
+              <div className="kpi-value mono">{showConverted(vaultCashInr)}</div>
+              <div className="kpi-meta"><span className="mono">GL-CASH-VAULT</span> (INR Reserve)</div>
             </div>
             <div className="kpi-card">
-              <div className="kpi-label">Total Customer Deposits</div>
+              <div className="kpi-label">Total Customer Deposits ({displayCurrency})</div>
               <div className="kpi-value mono" style={{ color: 'var(--primary)' }}>
-                {formatCurrency(overview.summary.total_customer_deposits_cents)}
+                {showConverted(overview.summary.total_customer_deposits_cents)}
               </div>
               <div className="kpi-meta">
                 {overview.summary.active_accounts} active • {overview.summary.frozen_accounts} frozen accounts
               </div>
             </div>
             <div className="kpi-card">
-              <div className="kpi-label">Wire & Service Fee Revenue</div>
+              <div className="kpi-label">RTGS / Wire Fee Revenue</div>
               <div className="kpi-value mono" style={{ color: 'var(--emerald)' }}>
-                {formatCurrency(feeRevenue)}
+                {showConverted(feeRevenueInr)}
               </div>
-              <div className="kpi-meta">Clearing Receivable: <span className="mono">{formatCurrency(extClearing)}</span></div>
+              <div className="kpi-meta">NPCI Clearing: <span className="mono">{showConverted(extClearingInr)}</span></div>
             </div>
             <div className="kpi-card">
-              <div className="kpi-label">Compliance Review Queue</div>
+              <div className="kpi-label">RTGS / Compliance Queue</div>
               <div className="kpi-value mono" style={{ color: overview.summary.pendingTransfersCount > 0 ? 'var(--amber)' : 'var(--text)' }}>
                 {overview.summary.pendingTransfersCount}
               </div>
@@ -262,6 +284,7 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                   <tr>
                     <th>GL Account #</th>
                     <th>Account Name</th>
+                    <th>Currency</th>
                     <th>Classification</th>
                     <th style={{ textAlign: 'right' }}>Current Balance</th>
                   </tr>
@@ -271,11 +294,10 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                     <tr key={gl.id}>
                       <td className="mono" style={{ fontWeight: 600 }}>{gl.account_number}</td>
                       <td style={{ fontWeight: 600 }}>{gl.account_name}</td>
-                      <td>
-                        <span className="badge badge-purple">{gl.account_type.replace('_', ' ')}</span>
-                      </td>
+                      <td><span className="badge badge-blue mono">{gl.currency}</span></td>
+                      <td><span className="badge badge-purple">{gl.account_type.replace('_', ' ')}</span></td>
                       <td className="mono" style={{ textAlign: 'right', fontWeight: 700 }}>
-                        {formatCurrency(gl.balance_cents)}
+                        {formatCurrency(gl.balance_cents, gl.currency, numberSystem)}
                       </td>
                     </tr>
                   ))}
@@ -295,9 +317,9 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
               <table>
                 <thead>
                   <tr>
-                    <th>Reference</th>
+                    <th>UTR / Reference</th>
                     <th>From → To</th>
-                    <th>Type / Rail</th>
+                    <th>Rail</th>
                     <th>Status</th>
                     <th style={{ textAlign: 'right' }}>Amount</th>
                   </tr>
@@ -317,20 +339,14 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                           {formatAccountNumber(t.from_account_number)} → {formatAccountNumber(t.to_account_number)}
                         </div>
                       </td>
+                      <td><span className="badge badge-slate">{t.rail}</span></td>
                       <td>
-                        <span className="badge badge-slate">{t.type.replace('_', ' ')}</span>
-                      </td>
-                      <td>
-                        <span
-                          className={`badge ${
-                            t.status === 'completed' ? 'badge-green' : t.status === 'pending_review' ? 'badge-amber' : 'badge-red'
-                          }`}
-                        >
+                        <span className={`badge ${t.status === 'completed' ? 'badge-green' : t.status === 'pending_review' ? 'badge-amber' : 'badge-red'}`}>
                           {t.status.replace('_', ' ')}
                         </span>
                       </td>
                       <td className="mono" style={{ textAlign: 'right', fontWeight: 700 }}>
-                        {formatCurrency(t.amount_cents)}
+                        {formatCurrency(t.amount_cents, t.currency || 'INR', numberSystem)}
                       </td>
                     </tr>
                   ))}
@@ -370,7 +386,7 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                   </div>
                   {tellerLookup && !tellerLookup.error && (
                     <div className="alert alert-info" style={{ marginTop: 8, marginBottom: 0, padding: '8px 12px', fontSize: 12.5 }}>
-                      Holder: <strong>{tellerLookup.owner_name}</strong> ({tellerLookup.account_name}, {tellerLookup.status})
+                      Holder: <strong>{tellerLookup.owner_name}</strong> ({tellerLookup.account_name} • <strong>{tellerLookup.currency}</strong>, {tellerLookup.status})
                     </div>
                   )}
                   {tellerLookup?.error && (
@@ -389,12 +405,12 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                     </select>
                   </div>
                   <div className="field">
-                    <label>Cash Amount (USD)</label>
+                    <label>Cash Amount ({tellerLookup?.currency || 'INR'})</label>
                     <input
                       className="input mono"
                       type="number"
                       min="1"
-                      step="0.01"
+                      step={tellerLookup?.currency === 'JPY' ? '1' : '0.01'}
                       required
                       value={tellerAmount}
                       onChange={(e) => setTellerAmount(e.target.value)}
@@ -408,7 +424,7 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                     className="input"
                     value={tellerDesc}
                     onChange={(e) => setTellerDesc(e.target.value)}
-                    placeholder="e.g. Verified cash bundle at Window #2"
+                    placeholder="e.g. Verified cash bundle at Counter #2"
                   />
                 </div>
 
@@ -457,20 +473,22 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                       value={onboardForm.accountType}
                       onChange={(e) => setOnboardForm({ ...onboardForm, accountType: e.target.value })}
                     >
-                      <option value="checking">Checking (with Card)</option>
-                      <option value="savings">High-Yield Savings</option>
+                      <option value="savings">Savings Account</option>
+                      <option value="checking">Current Account</option>
                       <option value="business">Business Operating</option>
                     </select>
                   </div>
                   <div className="field">
-                    <label>Branch</label>
+                    <label>Currency</label>
                     <select
                       className="select"
-                      value={onboardForm.branchId}
-                      onChange={(e) => setOnboardForm({ ...onboardForm, branchId: e.target.value })}
+                      value={onboardForm.currency}
+                      onChange={(e) => setOnboardForm({ ...onboardForm, currency: e.target.value })}
                     >
-                      {branches.map((b) => (
-                        <option key={b.id} value={b.id}>{b.code} — {b.city}</option>
+                      {CURRENCY_LIST.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {c.code} ({c.symbol}) {c.primary ? '★ Primary' : ''}
+                        </option>
                       ))}
                     </select>
                   </div>
@@ -478,23 +496,47 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
 
                 <div className="form-grid">
                   <div className="field">
-                    <label>In-Person KYC Verification</label>
+                    <label>Branch (IFSC)</label>
+                    <select
+                      className="select"
+                      value={onboardForm.branchId}
+                      onChange={(e) => setOnboardForm({ ...onboardForm, branchId: e.target.value })}
+                    >
+                      {branches.map((b) => (
+                        <option key={b.id} value={b.id}>{b.city} — {b.ifsc_code}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>PAN Number</label>
+                    <input
+                      className="input mono"
+                      value={onboardForm.panNumber}
+                      onChange={(e) => setOnboardForm({ ...onboardForm, panNumber: e.target.value })}
+                      placeholder="ABCDE1234F"
+                    />
+                  </div>
+                </div>
+
+                <div className="form-grid">
+                  <div className="field">
+                    <label>In-Person KYC Tier</label>
                     <select
                       className="select"
                       value={onboardForm.kycStatus}
                       onChange={(e) => setOnboardForm({ ...onboardForm, kycStatus: e.target.value })}
                     >
-                      <option value="verified">Verified (High Daily Limit)</option>
-                      <option value="standard">Standard</option>
+                      <option value="verified">Verified (₹25L Daily Limit)</option>
+                      <option value="standard">Standard (₹1L Daily Limit)</option>
                     </select>
                   </div>
                   <div className="field">
-                    <label>Opening Cash Deposit (USD)</label>
+                    <label>Opening Cash ({onboardForm.currency})</label>
                     <input
                       className="input mono"
                       type="number"
                       min="0"
-                      step="0.01"
+                      step={onboardForm.currency === 'JPY' ? '1' : '0.01'}
                       value={onboardForm.initialCash}
                       onChange={(e) => setOnboardForm({ ...onboardForm, initialCash: e.target.value })}
                     />
@@ -505,7 +547,7 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                   Open Branch Account & Generate Number
                 </button>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 8 }}>
-                  Default login password assigned for new branch-onboarded customer: <span className="mono">Customer@123</span>
+                  Default login password assigned: <span className="mono">Customer@123</span>
                 </div>
               </form>
             </div>
@@ -517,33 +559,25 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
         <div className="panel">
           <div className="panel-header">
             <h3 className="panel-title">
-              <ShieldAlert size={18} color="#d97706" /> High-Value Wire & Compliance Queue
+              <ShieldAlert size={18} color="#d97706" /> High-Value RTGS & Compliance Queue
             </h3>
             <span className="badge badge-amber">{overview.pendingTransfers.length} Pending</span>
           </div>
           <div className="panel-body">
             {!isOfficerOrAdmin && (
               <div className="alert alert-info">
-                You are signed in as a Bank Teller. Only a <strong>Bank Officer</strong> or <strong>Admin</strong> can approve or reject held transfers.
+                Signed in as Bank Teller. Only a <strong>Bank Officer</strong> or <strong>Admin</strong> can approve or reject held transfers.
               </div>
             )}
             {overview.pendingTransfers.length === 0 ? (
               <div style={{ textAlign: 'center', padding: 28, color: 'var(--text-muted)' }}>
                 <CheckCircle2 size={28} color="#059669" style={{ marginBottom: 8 }} />
-                <div>Compliance queue is clear! No transfers currently held for review.</div>
+                <div>Compliance queue is clear!</div>
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 {overview.pendingTransfers.map((t) => (
-                  <div
-                    key={t.id}
-                    style={{
-                      border: '1px solid #fde68a',
-                      background: '#fffdf5',
-                      borderRadius: 12,
-                      padding: 16
-                    }}
-                  >
+                  <div key={t.id} style={{ border: '1px solid #fde68a', background: '#fffdf5', borderRadius: 12, padding: 16 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 10 }}>
                       <div>
                         <span className="badge badge-amber" style={{ marginRight: 8 }}>
@@ -555,9 +589,13 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                         </div>
                       </div>
                       <div style={{ textAlign: 'right' }}>
-                        <div className="mono" style={{ fontSize: 22, fontWeight: 700 }}>{formatCurrency(t.amount_cents)}</div>
+                        <div className="mono" style={{ fontSize: 22, fontWeight: 700 }}>
+                          {formatCurrency(t.amount_cents, t.currency || 'INR', numberSystem)}
+                        </div>
                         {t.fee_cents > 0 && (
-                          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>+ {formatCurrency(t.fee_cents)} wire fee</div>
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                            + {formatCurrency(t.fee_cents, t.currency || 'INR', numberSystem)} fee
+                          </div>
                         )}
                       </div>
                     </div>
@@ -600,20 +638,18 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
         <div className="panel">
           <div className="panel-header">
             <h3 className="panel-title">Customer Directory, KYC & Account Controls</h3>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <div style={{ position: 'relative' }}>
-                <Search size={14} style={{ position: 'absolute', left: 10, top: 11, color: 'var(--text-muted)' }} />
-                <input
-                  className="input"
-                  style={{ paddingLeft: 32, width: 260 }}
-                  placeholder="Name, email, or account #..."
-                  value={searchQ}
-                  onChange={(e) => {
-                    setSearchQ(e.target.value);
-                    loadBankData(e.target.value);
-                  }}
-                />
-              </div>
+            <div style={{ position: 'relative' }}>
+              <Search size={14} style={{ position: 'absolute', left: 10, top: 11, color: 'var(--text-muted)' }} />
+              <input
+                className="input"
+                style={{ paddingLeft: 32, width: 260 }}
+                placeholder="Name, PAN, email, or account #..."
+                value={searchQ}
+                onChange={(e) => {
+                  setSearchQ(e.target.value);
+                  loadBankData(e.target.value);
+                }}
+              />
             </div>
           </div>
           <div className="panel-body">
@@ -626,7 +662,7 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                         {c.full_name} <span style={{ fontWeight: 400, color: 'var(--text-muted)', fontSize: 13 }}>({c.email})</span>
                       </div>
                       <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                        Branch: {c.branch_name} • Phone: {c.phone || '—'} • Govt ID: {c.national_id || '—'}
+                        Branch: {c.branch_name} • PAN: <span className="mono">{c.pan_number || '—'}</span> • Aadhaar: <span className="mono">{c.national_id || '—'}</span>
                       </div>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -651,9 +687,9 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                       <thead>
                         <tr>
                           <th>Account #</th>
-                          <th>Name & Type</th>
+                          <th>Name & Currency</th>
                           <th>Balance</th>
-                          <th>Daily Limit</th>
+                          <th>IFSC</th>
                           <th>Status</th>
                           <th style={{ textAlign: 'right' }}>Actions</th>
                         </tr>
@@ -663,10 +699,10 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                           <tr key={acc.id}>
                             <td className="mono" style={{ fontWeight: 600 }}>{formatAccountNumber(acc.account_number)}</td>
                             <td>
-                              {acc.account_name} <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>({acc.account_type})</span>
+                              {acc.account_name} <span className="badge badge-blue mono" style={{ marginLeft: 4 }}>{acc.currency}</span>
                             </td>
-                            <td className="mono" style={{ fontWeight: 700 }}>{formatCurrency(acc.balance_cents)}</td>
-                            <td className="mono">{formatCurrency(acc.daily_limit_cents)}</td>
+                            <td className="mono" style={{ fontWeight: 700 }}>{formatCurrency(acc.balance_cents, acc.currency, numberSystem)}</td>
+                            <td className="mono">{acc.ifsc_code}</td>
                             <td>
                               <span className={`badge ${acc.status === 'active' ? 'badge-green' : 'badge-red'}`}>
                                 {acc.status}
@@ -717,7 +753,7 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
             <table>
               <thead>
                 <tr>
-                  <th>Reference / Date</th>
+                  <th>UTR / Date</th>
                   <th>From → To</th>
                   <th>Description</th>
                   <th>Rail</th>
@@ -743,16 +779,12 @@ export default function BankPortal({ user, activeTab, setActiveTab, onOpenReceip
                     <td style={{ maxWidth: 260 }}>{t.description}</td>
                     <td><span className="badge badge-slate">{t.rail}</span></td>
                     <td>
-                      <span
-                        className={`badge ${
-                          t.status === 'completed' ? 'badge-green' : t.status === 'pending_review' ? 'badge-amber' : 'badge-red'
-                        }`}
-                      >
+                      <span className={`badge ${t.status === 'completed' ? 'badge-green' : t.status === 'pending_review' ? 'badge-amber' : 'badge-red'}`}>
                         {t.status.replace('_', ' ')}
                       </span>
                     </td>
                     <td className="mono" style={{ textAlign: 'right', fontWeight: 700 }}>
-                      {formatCurrency(t.amount_cents)}
+                      {formatCurrency(t.amount_cents, t.currency || 'INR', numberSystem)}
                     </td>
                   </tr>
                 ))}

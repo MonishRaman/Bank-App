@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { X, Printer, CheckCircle2, Clock, XCircle, BookOpen } from 'lucide-react';
 import { apiFetch, formatAccountNumber, formatCurrency, formatDateTime } from '../api';
 
-export default function ReceiptModal({ transactionId, onClose }) {
+export default function ReceiptModal({ transactionId, onClose, numberSystem = 'indian' }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -21,6 +21,9 @@ export default function ReceiptModal({ transactionId, onClose }) {
 
   const txn = data?.transaction;
   const entries = data?.ledgerEntries || [];
+  const srcCur = txn?.currency || 'INR';
+  const tgtCur = txn?.target_currency || srcCur;
+  const isCrossFx = srcCur !== tgtCur;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -57,7 +60,7 @@ export default function ReceiptModal({ transactionId, onClose }) {
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
                   <div>
-                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Reference ID</div>
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Reference / UTR ID</div>
                     <div className="mono" style={{ fontWeight: 700, fontSize: 15 }}>{txn.reference_id}</div>
                   </div>
                   <span
@@ -76,12 +79,22 @@ export default function ReceiptModal({ transactionId, onClose }) {
                   </span>
                 </div>
 
-                <div style={{ fontSize: 30, fontWeight: 700, marginBottom: 4 }} className="mono">
-                  {formatCurrency(txn.amount_cents)}
+                <div style={{ fontSize: 28, fontWeight: 700, marginBottom: 4 }} className="mono">
+                  {formatCurrency(txn.amount_cents, srcCur, numberSystem)}
+                  {isCrossFx && (
+                    <span style={{ fontSize: 17, color: 'var(--emerald)', marginLeft: 10 }}>
+                      → {formatCurrency(txn.target_amount_cents, tgtCur, numberSystem)}
+                    </span>
+                  )}
                 </div>
+                {isCrossFx && (
+                  <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                    FX Conversion Rate: <span className="mono">1 {srcCur} = {txn.fx_rate} {tgtCur}</span>
+                  </div>
+                )}
                 {txn.fee_cents > 0 && (
-                  <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                    Includes network/wire fee: <span className="mono">{formatCurrency(txn.fee_cents)}</span>
+                  <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                    Includes RTGS/Wire fee: <span className="mono">{formatCurrency(txn.fee_cents, srcCur, numberSystem)}</span>
                   </div>
                 )}
               </div>
@@ -91,14 +104,14 @@ export default function ReceiptModal({ transactionId, onClose }) {
                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>From Account</div>
                   <div style={{ fontWeight: 600 }}>{txn.from_owner_name || txn.from_account_name || 'Bank GL'}</div>
                   <div className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                    {formatAccountNumber(txn.from_account_number)}
+                    {formatAccountNumber(txn.from_account_number)} ({srcCur})
                   </div>
                 </div>
                 <div>
                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>To Account</div>
                   <div style={{ fontWeight: 600 }}>{txn.to_owner_name || txn.to_account_name || 'Bank GL'}</div>
                   <div className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                    {formatAccountNumber(txn.to_account_number)}
+                    {formatAccountNumber(txn.to_account_number)} ({tgtCur})
                   </div>
                 </div>
                 <div>
@@ -148,7 +161,7 @@ export default function ReceiptModal({ transactionId, onClose }) {
                             <td>
                               <div style={{ fontWeight: 600 }}>{entry.account_name}</div>
                               <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                                {formatAccountNumber(entry.account_number)}
+                                {formatAccountNumber(entry.account_number)} ({entry.currency || 'INR'})
                               </div>
                             </td>
                             <td>
@@ -157,9 +170,9 @@ export default function ReceiptModal({ transactionId, onClose }) {
                               </span>
                             </td>
                             <td className="mono" style={{ fontWeight: 600 }}>
-                              {formatCurrency(entry.amount_cents)}
+                              {formatCurrency(entry.amount_cents, entry.currency || 'INR', numberSystem)}
                             </td>
-                            <td className="mono">{formatCurrency(entry.balance_after_cents)}</td>
+                            <td className="mono">{formatCurrency(entry.balance_after_cents, entry.currency || 'INR', numberSystem)}</td>
                           </tr>
                         ))}
                       </tbody>

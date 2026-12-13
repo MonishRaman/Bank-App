@@ -20,13 +20,25 @@ import {
 } from 'lucide-react';
 import {
   apiFetch,
+  CURRENCY_LIST,
+  convertMinor,
   formatAccountNumber,
   formatCardNumber,
   formatCurrency,
-  formatDateTime
+  formatDateTime,
+  formatIndianShort,
+  getCurrencyMeta,
+  toMinorUnits
 } from '../api';
 
-export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenReceipt }) {
+export default function CustomerPortal({
+  user,
+  activeTab,
+  setActiveTab,
+  onOpenReceipt,
+  displayCurrency = 'INR',
+  numberSystem = 'indian'
+}) {
   const [dashboard, setDashboard] = useState(null);
   const [branches, setBranches] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -35,8 +47,8 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
 
   // Deposit form
   const [depAccountId, setDepAccountId] = useState('');
-  const [depAmount, setDepAmount] = useState('500');
-  const [depRail, setDepRail] = useState('ACH');
+  const [depAmount, setDepAmount] = useState('5000');
+  const [depRail, setDepRail] = useState('UPI');
   const [depDesc, setDepDesc] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -44,7 +56,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
   const [trFromId, setTrFromId] = useState('');
   const [trToNumber, setTrToNumber] = useState('');
   const [trAmount, setTrAmount] = useState('');
-  const [trRail, setTrRail] = useState('INTERNAL');
+  const [trRail, setTrRail] = useState('IMPS');
   const [trDesc, setTrDesc] = useState('');
   const [verifiedRecipient, setVerifiedRecipient] = useState(null);
   const [verifyError, setVerifyError] = useState('');
@@ -52,6 +64,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
   // Open new account modal
   const [showNewAccount, setShowNewAccount] = useState(false);
   const [newAccType, setNewAccType] = useState('savings');
+  const [newAccCurrency, setNewAccCurrency] = useState('INR');
   const [newAccName, setNewAccName] = useState('');
   const [newAccBranch, setNewAccBranch] = useState('1');
   const [justCreatedAcc, setJustCreatedAcc] = useState(null);
@@ -110,9 +123,11 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
   async function handleDeposit(e) {
     e.preventDefault();
     setBanner({ type: '', text: '' });
-    const cents = Math.round(Number(depAmount) * 100);
+    const srcAcc = dashboard?.accounts.find((a) => String(a.id) === depAccountId);
+    const cur = srcAcc?.currency || 'INR';
+    const cents = toMinorUnits(Number(depAmount), cur);
     if (!Number.isFinite(cents) || cents <= 0) {
-      setBanner({ type: 'error', text: 'Enter a valid positive dollar amount.' });
+      setBanner({ type: 'error', text: 'Enter a valid positive amount.' });
       return;
     }
     setSubmitting(true);
@@ -128,7 +143,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
       });
       setBanner({
         type: 'success',
-        text: `Added ${formatCurrency(cents)} successfully! Reference: ${res.transaction.reference_id}`
+        text: `Added ${formatCurrency(cents, cur, numberSystem)} successfully! UTR/Ref: ${res.transaction.reference_id}`
       });
       setDepDesc('');
       await loadDashboard();
@@ -142,7 +157,9 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
   async function handleTransfer(e) {
     e.preventDefault();
     setBanner({ type: '', text: '' });
-    const cents = Math.round(Number(trAmount) * 100);
+    const srcAcc = dashboard?.accounts.find((a) => String(a.id) === trFromId);
+    const cur = srcAcc?.currency || 'INR';
+    const cents = toMinorUnits(Number(trAmount), cur);
     if (!Number.isFinite(cents) || cents <= 0) {
       setBanner({ type: 'error', text: 'Enter a valid positive transfer amount.' });
       return;
@@ -163,12 +180,16 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
       if (txn.status === 'pending_review') {
         setBanner({
           type: 'warn',
-          text: `Transfer ${txn.reference_id} for ${formatCurrency(cents)} placed in Bank Officer compliance review (funds held until approved).`
+          text: `Transfer ${txn.reference_id} for ${formatCurrency(cents, cur, numberSystem)} placed in Bank Officer compliance review (funds held until approved).`
         });
       } else {
+        const fxNote =
+          txn.currency !== txn.target_currency
+            ? ` (Converted to ${formatCurrency(txn.target_amount_cents, txn.target_currency, numberSystem)})`
+            : '';
         setBanner({
           type: 'success',
-          text: `Transfer completed! ${formatCurrency(cents)} sent. Reference: ${txn.reference_id}`
+          text: `Transfer completed! ${formatCurrency(cents, cur, numberSystem)} sent${fxNote}. Ref: ${txn.reference_id}`
         });
       }
       setTrAmount('');
@@ -190,6 +211,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
         method: 'POST',
         body: JSON.stringify({
           accountType: newAccType,
+          currency: newAccCurrency,
           accountName: newAccName,
           branchId: Number(newAccBranch)
         })
@@ -237,19 +259,26 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
 
   function exportCsv() {
     if (!dashboard?.transactions) return;
-    const headers = ['Reference', 'Date', 'Type', 'Rail', 'From Account', 'To Account', 'Amount USD', 'Fee USD', 'Status', 'Description'];
-    const rows = dashboard.transactions.map((t) => [
-      t.reference_id,
-      t.created_at,
-      t.type,
-      t.rail,
-      t.from_account_number || '',
-      t.to_account_number || '',
-      (t.amount_cents / 100).toFixed(2),
-      (t.fee_cents / 100).toFixed(2),
-      t.status,
-      `"${(t.description || '').replace(/"/g, '""')}"`
-    ]);
+    const headers = ['Reference', 'Date', 'Type', 'Rail', 'From Account', 'To Account', 'Currency', 'Amount', 'Target Currency', 'Target Amount', 'Fee', 'Status', 'Description'];
+    const rows = dashboard.transactions.map((t) => {
+      const c1 = getCurrencyMeta(t.currency || 'INR');
+      const c2 = getCurrencyMeta(t.target_currency || t.currency || 'INR');
+      return [
+        t.reference_id,
+        t.created_at,
+        t.type,
+        t.rail,
+        t.from_account_number || '',
+        t.to_account_number || '',
+        c1.code,
+        (t.amount_cents / Math.pow(10, c1.decimals)).toFixed(c1.decimals),
+        c2.code,
+        ((t.target_amount_cents ?? t.amount_cents) / Math.pow(10, c2.decimals)).toFixed(c2.decimals),
+        (t.fee_cents / Math.pow(10, c1.decimals)).toFixed(c1.decimals),
+        t.status,
+        `"${(t.description || '').replace(/"/g, '""')}"`
+      ];
+    });
     const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -264,10 +293,31 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
     return <div style={{ color: 'var(--text-muted)' }}>Loading your accounts...</div>;
   }
 
-  const { accounts, cards, beneficiaries, transactions, settings } = dashboard;
+  const { accounts, cards, beneficiaries, transactions, settings, ratesToInr } = dashboard;
   const myAccountIds = new Set(accounts.map((a) => a.id));
-  const totalBalanceCents = accounts.reduce((s, a) => s + a.balance_cents, 0);
-  const totalAvailableCents = accounts.reduce((s, a) => s + a.available_cents, 0);
+
+  // Consolidate multi-currency accounts into selected displayCurrency (INR primary)
+  const totalDisplayBalance = accounts.reduce(
+    (sum, a) => sum + convertMinor(a.balance_cents, a.currency, displayCurrency, ratesToInr),
+    0
+  );
+  const totalDisplayAvailable = accounts.reduce(
+    (sum, a) => sum + convertMinor(a.available_cents, a.currency, displayCurrency, ratesToInr),
+    0
+  );
+
+  const selectedDepAcc = accounts.find((a) => String(a.id) === depAccountId) || accounts[0];
+  const selectedTrFrom = accounts.find((a) => String(a.id) === trFromId) || accounts[0];
+  const depCur = selectedDepAcc?.currency || 'INR';
+  const trFromCur = selectedTrFrom?.currency || 'INR';
+  const trMinor = toMinorUnits(Number(trAmount) || 0, trFromCur);
+  const trInrEquiv = convertMinor(trMinor, trFromCur, 'INR', ratesToInr);
+  const isCrossFxTransfer = verifiedRecipient && verifiedRecipient.currency !== trFromCur;
+  const fxPreviewTargetMinor = isCrossFxTransfer
+    ? convertMinor(trMinor, trFromCur, verifiedRecipient.currency, ratesToInr)
+    : trMinor;
+
+  const wireFeeInFromCur = convertMinor(settings.wireFeeCents, 'INR', trFromCur, ratesToInr);
 
   const filteredTxns = transactions.filter((t) => {
     if (txStatusFilter !== 'all' && t.status !== txStatusFilter) return false;
@@ -291,6 +341,11 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
       : isDebit
       ? `${t.to_owner_name || t.to_account_name || 'External'} (${formatAccountNumber(t.to_account_number)})`
       : `${t.from_owner_name || t.from_account_name || 'Deposit'} (${formatAccountNumber(t.from_account_number)})`;
+
+    const cur = t.currency || 'INR';
+    const tgtCur = t.target_currency || cur;
+    const displayAmt = !isDebit && !isSelfMove && cur !== tgtCur ? t.target_amount_cents : t.amount_cents;
+    const displayAmtCur = !isDebit && !isSelfMove && cur !== tgtCur ? tgtCur : cur;
 
     return (
       <tr key={t.id} style={{ cursor: 'pointer' }} onClick={() => onOpenReceipt(t.id)}>
@@ -344,16 +399,23 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
           }}
         >
           {isSelfMove ? '' : isDebit ? '-' : '+'}
-          {formatCurrency(t.amount_cents)}
+          {formatCurrency(displayAmt, displayAmtCur, numberSystem)}
+          {cur !== tgtCur && (
+            <div style={{ fontSize: 11, fontWeight: 400, color: 'var(--text-muted)' }}>
+              FX: {cur} → {tgtCur}
+            </div>
+          )}
           {t.fee_cents > 0 && (
             <div style={{ fontSize: 11, fontWeight: 400, color: 'var(--text-muted)' }}>
-              Fee: {formatCurrency(t.fee_cents)}
+              Fee: {formatCurrency(t.fee_cents, cur, numberSystem)}
             </div>
           )}
         </td>
       </tr>
     );
   }
+
+  const shortHint = formatIndianShort(totalDisplayBalance, displayCurrency);
 
   return (
     <div>
@@ -368,29 +430,33 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
         <>
           <div className="kpi-grid">
             <div className="kpi-card">
-              <div className="kpi-label">Total Consolidated Balance</div>
-              <div className="kpi-value mono">{formatCurrency(totalBalanceCents)}</div>
-              <div className="kpi-meta">Across {accounts.length} active deposit account(s)</div>
+              <div className="kpi-label">
+                <span>Consolidated Net Balance ({displayCurrency})</span>
+                {shortHint && <span className="badge badge-blue">{shortHint}</span>}
+              </div>
+              <div className="kpi-value mono">{formatCurrency(totalDisplayBalance, displayCurrency, numberSystem)}</div>
+              <div className="kpi-meta">Across {accounts.length} multi-currency deposit account(s)</div>
             </div>
             <div className="kpi-card">
-              <div className="kpi-label">Available to Spend / Transfer</div>
+              <div className="kpi-label">Available to Spend ({displayCurrency})</div>
               <div className="kpi-value mono" style={{ color: 'var(--emerald)' }}>
-                {formatCurrency(totalAvailableCents)}
+                {formatCurrency(totalDisplayAvailable, displayCurrency, numberSystem)}
               </div>
               <div className="kpi-meta">
-                {totalBalanceCents > totalAvailableCents
-                  ? `${formatCurrency(totalBalanceCents - totalAvailableCents)} currently on compliance hold`
+                {totalDisplayBalance > totalDisplayAvailable
+                  ? `${formatCurrency(totalDisplayBalance - totalDisplayAvailable, displayCurrency, numberSystem)} on compliance hold`
                   : 'All funds cleared & available'}
               </div>
             </div>
             <div className="kpi-card">
-              <div className="kpi-label">KYC Verification Tier</div>
+              <div className="kpi-label">KYC & Compliance Tier</div>
               <div className="kpi-value" style={{ fontSize: 20, display: 'flex', alignItems: 'center', gap: 8 }}>
                 <ShieldCheck size={20} color={user.kyc_status === 'verified' ? '#059669' : '#d97706'} />
                 <span style={{ textTransform: 'capitalize' }}>{user.kyc_status}</span>
               </div>
               <div className="kpi-meta">
-                Savings APY: {(settings.savingsApyBps / 100).toFixed(2)}% • Wire Review ≥ {formatCurrency(settings.highValueThresholdCents)}
+                Savings: {(settings.savingsApyBps / 100).toFixed(2)}% p.a. • RTGS Review ≥{' '}
+                {formatCurrency(settings.highValueThresholdCents, 'INR', numberSystem)}
               </div>
             </div>
             <div className="kpi-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
@@ -410,7 +476,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-            <h3 style={{ margin: 0, fontSize: 16 }}>Your Bank Accounts</h3>
+            <h3 style={{ margin: 0, fontSize: 16 }}>Your Bank Accounts (INR Primary & Multi-Currency)</h3>
             <button
               className="btn btn-outline btn-sm"
               onClick={() => {
@@ -418,25 +484,34 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                 setShowNewAccount(true);
               }}
             >
-              <PlusCircle size={14} /> Open Checking / Savings Account
+              <PlusCircle size={14} /> Open INR / Multi-Currency Account
             </button>
           </div>
 
           <div className="accounts-grid">
             {accounts.map((acc) => {
               const limitPct = Math.min(100, Math.round((acc.daily_used_cents / Math.max(1, acc.daily_limit_cents)) * 100));
+              const accShort = formatIndianShort(acc.balance_cents, acc.currency);
+              const convertedView =
+                acc.currency !== displayCurrency
+                  ? convertMinor(acc.balance_cents, acc.currency, displayCurrency, ratesToInr)
+                  : null;
+
               return (
                 <div key={acc.id} className={`account-card ${acc.status === 'frozen' ? 'frozen' : ''}`}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                     <div>
                       <div style={{ fontWeight: 700, fontSize: 16 }}>{acc.account_name}</div>
                       <div style={{ fontSize: 12, color: 'var(--text-muted)', textTransform: 'capitalize' }}>
-                        {acc.account_type} • {acc.branch_name}
+                        {acc.account_type} • {acc.currency} • {acc.branch_name}
                       </div>
                     </div>
-                    <span className={`badge ${acc.status === 'active' ? 'badge-green' : 'badge-red'}`}>
-                      {acc.status}
-                    </span>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <span className="badge badge-blue mono">{acc.currency}</span>
+                      <span className={`badge ${acc.status === 'active' ? 'badge-green' : 'badge-red'}`}>
+                        {acc.status}
+                      </span>
+                    </div>
                   </div>
 
                   <div>
@@ -455,19 +530,29 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                   </div>
 
                   <div>
-                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Ledger Balance</div>
-                    <div className="mono" style={{ fontSize: 26, fontWeight: 700 }}>{formatCurrency(acc.balance_cents)}</div>
-                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                      Available: <span className="mono">{formatCurrency(acc.available_cents)}</span> • Routing:{' '}
-                      <span className="mono">{acc.routing_number}</span>
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between' }}>
+                      <span>Native Balance ({acc.currency})</span>
+                      {accShort && <span className="mono" style={{ fontWeight: 600, color: 'var(--primary)' }}>≈ {accShort}</span>}
+                    </div>
+                    <div className="mono" style={{ fontSize: 26, fontWeight: 700 }}>
+                      {formatCurrency(acc.balance_cents, acc.currency, numberSystem)}
+                    </div>
+                    {convertedView !== null && (
+                      <div style={{ fontSize: 12.5, color: 'var(--emerald)', fontWeight: 600 }} className="mono">
+                        ≈ {formatCurrency(convertedView, displayCurrency, numberSystem)} ({displayCurrency} equiv.)
+                      </div>
+                    )}
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                      Avail: <span className="mono">{formatCurrency(acc.available_cents, acc.currency, numberSystem)}</span> • IFSC:{' '}
+                      <span className="mono">{acc.ifsc_code}</span>
                     </div>
                   </div>
 
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 5 }}>
-                      <span>Daily Transfer Limit Used</span>
+                      <span>Daily Limit Used</span>
                       <span className="mono">
-                        {formatCurrency(acc.daily_used_cents)} / {formatCurrency(acc.daily_limit_cents)}
+                        {formatCurrency(acc.daily_used_cents, acc.currency, numberSystem)} / {formatCurrency(acc.daily_limit_cents, acc.currency, numberSystem)}
                       </span>
                     </div>
                     <div className="progress-track">
@@ -513,7 +598,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
               <table>
                 <thead>
                   <tr>
-                    <th>Reference / Date</th>
+                    <th>UTR / Reference</th>
                     <th>Description & Counterparty</th>
                     <th>Rail</th>
                     <th>Status</th>
@@ -541,52 +626,53 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
           <div className="panel">
             <div className="panel-header">
               <h3 className="panel-title">
-                <PlusCircle size={18} color="#059669" /> Add Money (Self-Service Deposit)
+                <PlusCircle size={18} color="#059669" /> Add Money (UPI / IMPS / NetBanking / Card)
               </h3>
             </div>
             <div className="panel-body">
               <form onSubmit={handleDeposit}>
                 <div className="field">
-                  <label>Destination Meridian Account</label>
+                  <label>Destination Account</label>
                   <select className="select" value={depAccountId} onChange={(e) => setDepAccountId(e.target.value)}>
                     {accounts.map((a) => (
                       <option key={a.id} value={a.id}>
-                        {a.account_name} ({formatAccountNumber(a.account_number)}) — {formatCurrency(a.balance_cents)}
+                        {a.account_name} [{a.currency}] ({formatAccountNumber(a.account_number)}) — {formatCurrency(a.balance_cents, a.currency, numberSystem)}
                       </option>
                     ))}
                   </select>
                 </div>
 
                 <div className="field">
-                  <label>Funding Source / Rail</label>
+                  <label>Payment Rail</label>
                   <select className="select" value={depRail} onChange={(e) => setDepRail(e.target.value)}>
-                    <option value="ACH">ACH Instant Bank Transfer ($0 Fee)</option>
-                    <option value="CARD">Linked Debit Card Top-Up ($0 Fee)</option>
-                    <option value="EXTERNAL_BANK">External Linked Bank Account ($0 Fee)</option>
+                    <option value="UPI">UPI Instant (BHIM / GPay / PhonePe — ₹0 Fee)</option>
+                    <option value="IMPS">IMPS 24x7 Instant Bank Transfer (₹0 Fee)</option>
+                    <option value="NETBANKING">NetBanking External Account Link (₹0 Fee)</option>
+                    <option value="CARD">RuPay / Visa Debit Card Top-Up</option>
+                    <option value="SWIFT">International SWIFT Inward Remittance</option>
                   </select>
                 </div>
 
                 <div className="field">
-                  <label>Deposit Amount (USD)</label>
+                  <label>Deposit Amount ({depCur})</label>
                   <input
                     className="input mono"
                     type="number"
                     min="1"
-                    max="500000"
-                    step="0.01"
+                    step={depCur === 'JPY' ? '1' : '0.01'}
                     required
                     value={depAmount}
                     onChange={(e) => setDepAmount(e.target.value)}
                   />
                   <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
-                    {[100, 500, 1000, 5000, 15000].map((preset) => (
+                    {(depCur === 'INR' ? [500, 2500, 10000, 50000, 100000] : [100, 500, 1000, 5000]).map((preset) => (
                       <button
                         key={preset}
                         type="button"
                         className="btn btn-outline btn-sm mono"
                         onClick={() => setDepAmount(String(preset))}
                       >
-                        +${preset.toLocaleString()}
+                        +{getCurrencyMeta(depCur).symbol}{preset.toLocaleString('en-IN')}
                       </button>
                     ))}
                   </div>
@@ -598,12 +684,14 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                     className="input"
                     value={depDesc}
                     onChange={(e) => setDepDesc(e.target.value)}
-                    placeholder="e.g. Payroll top-up or Savings deposit"
+                    placeholder="e.g. UPI wallet load or Salary advance"
                   />
                 </div>
 
                 <button className="btn btn-emerald" style={{ width: '100%', padding: 11 }} disabled={submitting}>
-                  {submitting ? 'Settling Deposit...' : `Deposit ${formatCurrency(Math.round((Number(depAmount) || 0) * 100))}`}
+                  {submitting
+                    ? 'Settling Deposit...'
+                    : `Deposit ${formatCurrency(toMinorUnits(Number(depAmount) || 0, depCur), depCur, numberSystem)}`}
                 </button>
               </form>
             </div>
@@ -611,21 +699,34 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
 
           <div className="panel">
             <div className="panel-header">
-              <h3 className="panel-title">How Deposits Work in Core Ledger</h3>
+              <h3 className="panel-title">Live INR FX Reference Table</h3>
             </div>
-            <div className="panel-body" style={{ fontSize: 13.5, color: 'var(--text-secondary)', lineHeight: 1.65 }}>
-              <p style={{ marginTop: 0 }}>
-                Every deposit creates an atomic double-entry posting:
-              </p>
-              <ul style={{ paddingLeft: 18 }}>
-                <li><strong>Debit:</strong> <span className="mono">GL-EXT-CLEARING</span> (External Settlement Receivable)</li>
-                <li><strong>Credit:</strong> Your selected customer account</li>
-              </ul>
-              <p>
-                Need to deposit physical cash? Visit the <strong>Bank Side (Teller Desk)</strong> logged in as{' '}
-                <span className="mono">teller@meridianbank.com</span> to process an over-the-counter branch cash deposit against{' '}
-                <span className="mono">GL-CASH-VAULT</span>!
-              </p>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Currency</th>
+                    <th>Format Sample</th>
+                    <th style={{ textAlign: 'right' }}>1 Unit in INR</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {CURRENCY_LIST.map((c) => {
+                    const rate = ratesToInr?.[c.code] ?? c.defaultRateToInr;
+                    return (
+                      <tr key={c.code}>
+                        <td>
+                          <strong>{c.code}</strong> <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>({c.name})</span>
+                        </td>
+                        <td className="mono">{formatCurrency(toMinorUnits(1000, c.code), c.code, numberSystem)}</td>
+                        <td className="mono" style={{ textAlign: 'right', fontWeight: 600 }}>
+                          ₹{Number(rate).toFixed(2)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -636,7 +737,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
           <div className="panel">
             <div className="panel-header">
               <h3 className="panel-title">
-                <Send size={18} color="#1d4ed8" /> Transfer Money (Account-to-Account)
+                <Send size={18} color="#1d4ed8" /> Transfer Money (Domestic & Multi-Currency FX)
               </h3>
             </div>
             <div className="panel-body">
@@ -646,7 +747,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                   <select className="select" value={trFromId} onChange={(e) => setTrFromId(e.target.value)}>
                     {accounts.map((a) => (
                       <option key={a.id} value={a.id}>
-                        {a.account_name} ({formatAccountNumber(a.account_number)}) — Avail: {formatCurrency(a.available_cents)}
+                        {a.account_name} [{a.currency}] ({formatAccountNumber(a.account_number)}) — Avail: {formatCurrency(a.available_cents, a.currency, numberSystem)}
                       </option>
                     ))}
                   </select>
@@ -654,7 +755,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
 
                 {accounts.length > 1 && (
                   <div style={{ marginBottom: 14 }}>
-                    <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>Quick Own-Account Transfer:</div>
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>Quick Own-Account / FX Transfer:</div>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       {accounts
                         .filter((a) => String(a.id) !== trFromId)
@@ -668,7 +769,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                               handleVerifyRecipient(a.account_number);
                             }}
                           >
-                            {a.account_name} ({a.account_number.slice(-4)})
+                            {a.account_name} [{a.currency}]
                           </button>
                         ))}
                     </div>
@@ -687,13 +788,9 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                         setVerifiedRecipient(null);
                         setVerifyError('');
                       }}
-                      placeholder="12-digit account number (e.g. 1002...)"
+                      placeholder="12-digit account number (e.g. 9102...)"
                     />
-                    <button
-                      type="button"
-                      className="btn btn-outline"
-                      onClick={() => handleVerifyRecipient()}
-                    >
+                    <button type="button" className="btn btn-outline" onClick={() => handleVerifyRecipient()}>
                       Verify
                     </button>
                   </div>
@@ -701,8 +798,8 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                     <div className="alert alert-success" style={{ marginTop: 8, marginBottom: 0, padding: '8px 12px', fontSize: 12.5 }}>
                       <Check size={16} />
                       <span>
-                        Verified: <strong>{verifiedRecipient.owner_name}</strong> — {verifiedRecipient.account_name} (
-                        {verifiedRecipient.account_type}, {verifiedRecipient.branch_name}) [{verifiedRecipient.status}]
+                        Verified: <strong>{verifiedRecipient.owner_name}</strong> — {verifiedRecipient.account_name}{' '}
+                        [<strong>{verifiedRecipient.currency}</strong>, IFSC: <span className="mono">{verifiedRecipient.ifsc_code}</span>]
                       </span>
                     </div>
                   )}
@@ -715,49 +812,64 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
 
                 <div className="form-grid">
                   <div className="field">
-                    <label>Amount (USD)</label>
+                    <label>Amount ({trFromCur})</label>
                     <input
                       className="input mono"
                       type="number"
                       min="0.01"
-                      step="0.01"
+                      step={trFromCur === 'JPY' ? '1' : '0.01'}
                       required
                       value={trAmount}
                       onChange={(e) => setTrAmount(e.target.value)}
-                      placeholder="250.00"
+                      placeholder={trFromCur === 'INR' ? '5000' : '250'}
                     />
                   </div>
                   <div className="field">
                     <label>Transfer Rail</label>
                     <select className="select" value={trRail} onChange={(e) => setTrRail(e.target.value)}>
-                      <option value="INTERNAL">Internal Instant Transfer ($0 Fee)</option>
-                      <option value="WIRE">Priority Wire Transfer ({formatCurrency(settings.wireFeeCents)} Fee)</option>
+                      <option value="IMPS">IMPS Instant (₹0 Fee)</option>
+                      <option value="UPI">UPI Account Transfer (₹0 Fee)</option>
+                      <option value="NEFT">NEFT Clearing (₹0 Fee)</option>
+                      <option value="RTGS">RTGS Priority ({formatCurrency(wireFeeInFromCur, trFromCur, numberSystem)} Fee)</option>
+                      <option value="SWIFT">SWIFT Cross-Border ({formatCurrency(wireFeeInFromCur, trFromCur, numberSystem)} Fee)</option>
                     </select>
                   </div>
                 </div>
 
+                {isCrossFxTransfer && trMinor > 0 && (
+                  <div className="alert alert-info" style={{ fontSize: 12.5 }}>
+                    <span>
+                      <strong>Live FX Conversion Preview:</strong>{' '}
+                      <span className="mono">
+                        {formatCurrency(trMinor, trFromCur, numberSystem)} → {formatCurrency(fxPreviewTargetMinor, verifiedRecipient.currency, numberSystem)}
+                      </span>{' '}
+                      (settled automatically via multi-currency GL clearing)
+                    </span>
+                  </div>
+                )}
+
                 <div className="field">
-                  <label>Payment Description / Purpose</label>
+                  <label>Payment Remarks / Purpose</label>
                   <input
                     className="input"
                     value={trDesc}
                     onChange={(e) => setTrDesc(e.target.value)}
-                    placeholder="e.g. Invoice #104 or Rent split"
+                    placeholder="e.g. Vendor payment or Family remittance"
                   />
                 </div>
 
-                {Number(trAmount) * 100 >= settings.highValueThresholdCents && (
+                {trInrEquiv >= settings.highValueThresholdCents && (
                   <div className="alert alert-warn" style={{ fontSize: 12.5 }}>
-                    Transfers of {formatCurrency(settings.highValueThresholdCents)} or more to another customer require
-                    Bank Officer approval before final settlement.
+                    Transfers equivalent to {formatCurrency(settings.highValueThresholdCents, 'INR', numberSystem)} or more to
+                    another customer require Bank Officer approval before settlement.
                   </div>
                 )}
 
                 <button className="btn btn-primary" style={{ width: '100%', padding: 11 }} disabled={submitting}>
                   {submitting
                     ? 'Processing Transfer...'
-                    : `Send ${formatCurrency(Math.round((Number(trAmount) || 0) * 100))}${
-                        trRail === 'WIRE' ? ` (+ ${formatCurrency(settings.wireFeeCents)} fee)` : ''
+                    : `Send ${formatCurrency(trMinor, trFromCur, numberSystem)}${
+                        ['RTGS', 'SWIFT', 'WIRE'].includes(trRail) ? ` (+ ${formatCurrency(wireFeeInFromCur, trFromCur, numberSystem)} fee)` : ''
                       }`}
                 </button>
               </form>
@@ -793,7 +905,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                       <div>
                         <div style={{ fontWeight: 600 }}>{b.nickname} ({b.recipient_name})</div>
                         <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                          {formatAccountNumber(b.account_number)}
+                          {formatAccountNumber(b.account_number)} • IFSC: {b.ifsc_code || 'MRID0000001'}
                         </div>
                       </div>
                       <button
@@ -820,14 +932,12 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
           <div className="panel">
             <div className="panel-header">
               <h3 className="panel-title">
-                <CreditCard size={18} color="#1d4ed8" /> Virtual Debit Cards
+                <CreditCard size={18} color="#1d4ed8" /> Virtual RuPay & Global Debit Cards
               </h3>
             </div>
             <div className="panel-body">
               {cards.length === 0 ? (
-                <p style={{ color: 'var(--text-muted)' }}>
-                  No virtual debit cards issued yet. Open a Checking or Business account to get an instant card.
-                </p>
+                <p style={{ color: 'var(--text-muted)' }}>No virtual debit cards issued yet.</p>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
                   {cards.map((card) => {
@@ -837,7 +947,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                         <div className={`debit-card ${card.status === 'frozen' ? 'frozen' : ''}`}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                             <span style={{ fontSize: 13, fontWeight: 700, letterSpacing: '0.06em' }}>
-                              MERIDIAN DEBIT
+                              {(card.network || 'MERIDIAN RUPAY').toUpperCase()} ({card.currency || 'INR'})
                             </span>
                             <span className={`badge ${card.status === 'active' ? 'badge-green' : 'badge-amber'}`}>
                               {card.status}
@@ -866,7 +976,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
 
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
                           <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                            Linked to {card.account_name} (<span className="mono">{formatAccountNumber(card.account_number)}</span>)
+                            {card.account_name} (<span className="mono">{formatAccountNumber(card.account_number)}</span>)
                           </span>
                           <div style={{ display: 'flex', gap: 8 }}>
                             <button
@@ -876,12 +986,9 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                               {isRevealed ? <EyeOff size={14} /> : <Eye size={14} />}
                               {isRevealed ? 'Hide' : 'Reveal'}
                             </button>
-                            <button
-                              className="btn btn-outline btn-sm"
-                              onClick={() => handleToggleCardFreeze(card.id)}
-                            >
+                            <button className="btn btn-outline btn-sm" onClick={() => handleToggleCardFreeze(card.id)}>
                               {card.status === 'active' ? <Snowflake size={14} /> : <Unlock size={14} />}
-                              {card.status === 'active' ? 'Freeze Card' : 'Unfreeze'}
+                              {card.status === 'active' ? 'Freeze' : 'Unfreeze'}
                             </button>
                           </div>
                         </div>
@@ -909,7 +1016,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                       required
                       value={benNickname}
                       onChange={(e) => setBenNickname(e.target.value)}
-                      placeholder="e.g. Rent / Bob"
+                      placeholder="e.g. Rent / Vikram"
                     />
                   </div>
                   <div className="field">
@@ -943,7 +1050,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                       <div style={{ fontWeight: 600 }}>{b.nickname}</div>
                       <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{b.recipient_name}</div>
                       <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                        {formatAccountNumber(b.account_number)}
+                        {formatAccountNumber(b.account_number)} • {b.ifsc_code || 'MRID0000001'}
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: 6 }}>
@@ -979,7 +1086,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                 <input
                   className="input"
                   style={{ paddingLeft: 32, width: 230 }}
-                  placeholder="Search ref, memo, account..."
+                  placeholder="Search UTR, memo, account..."
                   value={txSearch}
                   onChange={(e) => setTxSearch(e.target.value)}
                 />
@@ -1004,7 +1111,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
             <table>
               <thead>
                 <tr>
-                  <th>Reference / Date</th>
+                  <th>UTR / Reference</th>
                   <th>Description & Counterparty</th>
                   <th>Rail</th>
                   <th>Status</th>
@@ -1031,7 +1138,7 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="panel-header">
               <h3 className="panel-title">
-                <Building size={18} color="#1d4ed8" /> Open Additional Bank Account
+                <Building size={18} color="#1d4ed8" /> Open INR or Multi-Currency Account
               </h3>
               <button className="btn btn-ghost btn-sm" onClick={() => setShowNewAccount(false)}>Close</button>
             </div>
@@ -1039,10 +1146,12 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
               {justCreatedAcc ? (
                 <div>
                   <div className="alert alert-success">
-                    New account opened! Its unique 12-digit account number has been permanently generated.
+                    New {justCreatedAcc.currency} account opened! Its unique 12-digit account number has been permanently generated.
                   </div>
                   <div style={{ background: '#0f172a', color: '#fff', borderRadius: 12, padding: 18, marginBottom: 16 }}>
-                    <div style={{ fontSize: 12, color: '#94a3b8' }}>{justCreatedAcc.account_name} ({justCreatedAcc.account_type})</div>
+                    <div style={{ fontSize: 12, color: '#94a3b8' }}>
+                      {justCreatedAcc.account_name} ({justCreatedAcc.account_type} • {justCreatedAcc.currency})
+                    </div>
                     <div className="mono" style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>
                       {formatAccountNumber(justCreatedAcc.account_number)}
                     </div>
@@ -1053,13 +1162,25 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                 </div>
               ) : (
                 <form onSubmit={handleOpenAccount}>
-                  <div className="field">
-                    <label>Account Type</label>
-                    <select className="select" value={newAccType} onChange={(e) => setNewAccType(e.target.value)}>
-                      <option value="savings">High-Yield Savings ({(settings.savingsApyBps / 100).toFixed(2)}% APY)</option>
-                      <option value="checking">Everyday Checking (Includes Virtual Debit Card)</option>
-                      <option value="business">Business Operating (Includes Virtual Debit Card)</option>
-                    </select>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label>Account Type</label>
+                      <select className="select" value={newAccType} onChange={(e) => setNewAccType(e.target.value)}>
+                        <option value="savings">Savings Account ({(settings.savingsApyBps / 100).toFixed(2)}% p.a.)</option>
+                        <option value="checking">Current Account</option>
+                        <option value="business">Business Operating</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>Account Currency</label>
+                      <select className="select" value={newAccCurrency} onChange={(e) => setNewAccCurrency(e.target.value)}>
+                        {CURRENCY_LIST.map((c) => (
+                          <option key={c.code} value={c.code}>
+                            {c.code} ({c.symbol}) — {c.name} {c.primary ? '★ Primary' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
                   <div className="field">
                     <label>Account Nickname</label>
@@ -1067,14 +1188,14 @@ export default function CustomerPortal({ user, activeTab, setActiveTab, onOpenRe
                       className="input"
                       value={newAccName}
                       onChange={(e) => setNewAccName(e.target.value)}
-                      placeholder="e.g. Emergency Reserve"
+                      placeholder={`e.g. Travel Wallet (${newAccCurrency})`}
                     />
                   </div>
                   <div className="field">
-                    <label>Issuing Branch</label>
+                    <label>Issuing Branch (IFSC)</label>
                     <select className="select" value={newAccBranch} onChange={(e) => setNewAccBranch(e.target.value)}>
                       {branches.map((b) => (
-                        <option key={b.id} value={b.id}>{b.code} — {b.name} ({b.city})</option>
+                        <option key={b.id} value={b.id}>{b.city} — {b.ifsc_code}</option>
                       ))}
                     </select>
                   </div>

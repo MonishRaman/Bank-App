@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ShieldCheck,
   CheckCircle2,
   AlertTriangle,
   Users,
@@ -9,19 +8,23 @@ import {
   Building2,
   ScrollText,
   UserPlus,
-  RefreshCw
+  RefreshCw,
+  Database,
+  Copy,
+  Check,
+  Globe2
 } from 'lucide-react';
-import { apiFetch, formatCurrency, formatDateTime } from '../api';
+import { apiFetch, convertMinor, formatCurrency, formatDateTime } from '../api';
 
-export default function AdminPortal({ activeTab }) {
+export default function AdminPortal({ activeTab, displayCurrency = 'INR', numberSystem = 'indian' }) {
   const [overview, setOverview] = useState(null);
   const [users, setUsers] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState({ type: '', text: '' });
   const [submitting, setSubmitting] = useState(false);
+  const [copiedSchema, setCopiedSchema] = useState(false);
 
-  // Staff provisioning form
   const [staffForm, setStaffForm] = useState({
     fullName: '',
     email: '',
@@ -31,19 +34,17 @@ export default function AdminPortal({ activeTab }) {
     phone: ''
   });
 
-  // Settings form state
   const [settingsForm, setSettingsForm] = useState({});
+  const [fxForm, setFxForm] = useState({});
 
-  // New Branch form
   const [branchForm, setBranchForm] = useState({
     code: '',
     name: '',
-    routingNumber: '',
-    swiftCode: 'MRIDUS33XXX',
+    ifscCode: '',
+    swiftCode: 'MRIDINBBXXX',
     city: ''
   });
 
-  // Audit filter
   const [auditFilter, setAuditFilter] = useState('');
 
   async function loadAdminData() {
@@ -58,10 +59,12 @@ export default function AdminPortal({ activeTab }) {
       setAuditLogs(logs.logs || []);
 
       const sMap = {};
-      for (const s of ov.settings || []) {
-        sMap[s.key] = s.value;
-      }
+      for (const s of ov.settings || []) sMap[s.key] = s.value;
       setSettingsForm(sMap);
+
+      const fMap = {};
+      for (const f of ov.fxRates || []) fMap[f.currency_code] = String(f.rate_to_inr);
+      setFxForm(fMap);
     } catch (err) {
       setBanner({ type: 'error', text: err.message });
     } finally {
@@ -73,6 +76,17 @@ export default function AdminPortal({ activeTab }) {
     loadAdminData();
   }, []);
 
+  async function handleCopySchema() {
+    try {
+      const res = await apiFetch('/api/admin/supabase-schema');
+      await navigator.clipboard.writeText(res.schemaSql);
+      setCopiedSchema(true);
+      setTimeout(() => setCopiedSchema(false), 2000);
+    } catch (err) {
+      setBanner({ type: 'error', text: err.message });
+    }
+  }
+
   async function handleCreateStaff(e) {
     e.preventDefault();
     setBanner({ type: '', text: '' });
@@ -80,10 +94,7 @@ export default function AdminPortal({ activeTab }) {
     try {
       const res = await apiFetch('/api/admin/staff', {
         method: 'POST',
-        body: JSON.stringify({
-          ...staffForm,
-          branchId: Number(staffForm.branchId)
-        })
+        body: JSON.stringify({ ...staffForm, branchId: Number(staffForm.branchId) })
       });
       setBanner({
         type: 'success',
@@ -131,6 +142,24 @@ export default function AdminPortal({ activeTab }) {
     }
   }
 
+  async function handleSaveFxRates(e) {
+    e.preventDefault();
+    setBanner({ type: '', text: '' });
+    setSubmitting(true);
+    try {
+      await apiFetch('/api/admin/fx-rates', {
+        method: 'PUT',
+        body: JSON.stringify({ rates: fxForm })
+      });
+      setBanner({ type: 'success', text: 'Live INR FX conversion rates updated!' });
+      await loadAdminData();
+    } catch (err) {
+      setBanner({ type: 'error', text: err.message });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function handleRunInterestBatch() {
     setBanner({ type: '', text: '' });
     setSubmitting(true);
@@ -138,7 +167,7 @@ export default function AdminPortal({ activeTab }) {
       const res = await apiFetch('/api/admin/interest-batch', { method: 'POST' });
       setBanner({
         type: 'success',
-        text: `Monthly Interest Batch complete! Paid ${formatCurrency(res.totalInterestCents)} across ${res.paidCount} savings accounts at ${res.apyPercent.toFixed(2)}% APY.`
+        text: `Monthly Interest Batch complete! Paid ${formatCurrency(res.totalInterestCents, 'INR', numberSystem)} across ${res.paidCount} INR savings accounts at ${res.apyPercent.toFixed(2)}% p.a.`
       });
       await loadAdminData();
     } catch (err) {
@@ -157,8 +186,8 @@ export default function AdminPortal({ activeTab }) {
         method: 'POST',
         body: JSON.stringify(branchForm)
       });
-      setBanner({ type: 'success', text: `Created Branch ${res.branch.code} — ${res.branch.name}.` });
-      setBranchForm({ code: '', name: '', routingNumber: '', swiftCode: 'MRIDUS33XXX', city: '' });
+      setBanner({ type: 'success', text: `Created Branch ${res.branch.code} — ${res.branch.name} (${res.branch.ifsc_code}).` });
+      setBranchForm({ code: '', name: '', ifscCode: '', swiftCode: 'MRIDINBBXXX', city: '' });
       await loadAdminData();
     } catch (err) {
       setBanner({ type: 'error', text: err.message });
@@ -171,7 +200,11 @@ export default function AdminPortal({ activeTab }) {
     return <div style={{ color: 'var(--text-muted)' }}>Loading System Admin console...</div>;
   }
 
-  const { integrity, branches, txnStats } = overview;
+  const { integrity, dbStatus, branches, txnStats } = overview;
+  const ratesMap = Object.fromEntries((overview.fxRates || []).map((r) => [r.currency_code, r.rate_to_inr]));
+  const showConverted = (inrPaise) =>
+    formatCurrency(convertMinor(inrPaise, 'INR', displayCurrency, ratesMap), displayCurrency, numberSystem);
+
   const filteredLogs = auditLogs.filter((l) => {
     if (!auditFilter.trim()) return true;
     const q = auditFilter.toLowerCase();
@@ -198,13 +231,13 @@ export default function AdminPortal({ activeTab }) {
             {integrity.balanced ? <CheckCircle2 size={20} /> : <AlertTriangle size={20} />}
             <div style={{ flex: 1 }}>
               <strong>
-                Double-Entry Core Ledger Audit:{' '}
-                {integrity.balanced ? 'BALANCED ($0.00 Discrepancy)' : 'IMBALANCE DETECTED'}
+                Multi-Currency Double-Entry Ledger Audit:{' '}
+                {integrity.balanced ? 'BALANCED (0.00 Discrepancy Across All Currencies)' : 'IMBALANCE DETECTED'}
               </strong>
               <div style={{ fontSize: 12.5, marginTop: 2 }}>
-                Journal Entries: <span className="mono">{integrity.entryCount}</span> • Total Debits:{' '}
-                <span className="mono">{formatCurrency(integrity.totalDebitsCents)}</span> • Total Credits:{' '}
-                <span className="mono">{formatCurrency(integrity.totalCreditsCents)}</span>
+                Journal Entries: <span className="mono">{integrity.entryCount}</span> • Consolidated INR Debits:{' '}
+                <span className="mono">{showConverted(integrity.totalDebitsCents)}</span> • Consolidated INR Credits:{' '}
+                <span className="mono">{showConverted(integrity.totalCreditsCents)}</span>
               </div>
             </div>
             <button className="btn btn-outline btn-sm" onClick={loadAdminData}>
@@ -212,42 +245,110 @@ export default function AdminPortal({ activeTab }) {
             </button>
           </div>
 
-          <div className="kpi-grid">
-            <div className="kpi-card">
-              <div className="kpi-label">Total Bank Assets (GL)</div>
-              <div className="kpi-value mono">{formatCurrency(integrity.assetsCents)}</div>
-              <div className="kpi-meta">Vault Cash + Clearing Receivables</div>
+          <div className="panel">
+            <div className="panel-header">
+              <h3 className="panel-title">
+                <Database size={18} color="#059669" /> Supabase Cloud Database Connection
+              </h3>
+              <span className={`badge ${dbStatus.mode === 'local_sqlite' ? 'badge-amber' : 'badge-green'}`}>
+                {dbStatus.modeLabel}
+              </span>
             </div>
-            <div className="kpi-card">
-              <div className="kpi-label">Customer Deposit Liabilities</div>
-              <div className="kpi-value mono" style={{ color: 'var(--primary)' }}>
-                {formatCurrency(integrity.customerDepositsCents)}
+            <div className="panel-body" style={{ fontSize: 13.5 }}>
+              <div className="form-grid" style={{ marginBottom: 12 }}>
+                <div>
+                  <div><strong>Active Mode:</strong> {dbStatus.modeLabel}</div>
+                  <div><strong>Connection Healthy:</strong> {dbStatus.connected ? 'Yes' : 'No'}</div>
+                  <div><strong>Schema Ready:</strong> {dbStatus.schemaReady ? 'Yes' : 'Run supabase/schema.sql'}</div>
+                </div>
+                <div>
+                  <div><strong>SUPABASE_URL:</strong> {dbStatus.supabaseUrlConfigured ? dbStatus.supabaseUrlPreview : 'Not set in .env'}</div>
+                  <div><strong>SERVICE_ROLE_KEY:</strong> {dbStatus.serviceRoleConfigured ? 'Configured' : 'Not set in .env'}</div>
+                  <div><strong>DATABASE_URL (Direct PG):</strong> {dbStatus.databaseUrlConfigured ? 'Configured (auto-schema)' : 'Optional / Not set'}</div>
+                </div>
               </div>
-              <div className="kpi-meta">Capital Reserve: <span className="mono">{formatCurrency(integrity.bankCapitalCents)}</span></div>
-            </div>
-            <div className="kpi-card">
-              <div className="kpi-label">Settled Transaction Volume</div>
-              <div className="kpi-value mono" style={{ color: 'var(--emerald)' }}>
-                {formatCurrency(txnStats.settled_volume_cents)}
-              </div>
-              <div className="kpi-meta">{txnStats.total_txns} total txns ({txnStats.pending_count} pending)</div>
-            </div>
-            <div className="kpi-card">
-              <div className="kpi-label">Net Fee Income vs Interest Exp</div>
-              <div className="kpi-value mono">
-                {formatCurrency(integrity.feeIncomeCents - integrity.interestExpenseCents)}
-              </div>
-              <div className="kpi-meta">
-                Fees: <span className="mono">{formatCurrency(integrity.feeIncomeCents)}</span> • Interest:{' '}
-                <span className="mono">{formatCurrency(integrity.interestExpenseCents)}</span>
+              {dbStatus.error && <div className="alert alert-warn">{dbStatus.error}</div>}
+              <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button className="btn btn-outline btn-sm" onClick={handleCopySchema}>
+                  {copiedSchema ? <Check size={14} color="#059669" /> : <Copy size={14} />}
+                  {copiedSchema ? 'Copied supabase/schema.sql!' : 'Copy supabase/schema.sql for Supabase SQL Editor'}
+                </button>
+                <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                  Add your Supabase URL & Service Role Key (or Postgres URI) to <span className="mono">d:\bank\.env</span> and restart the server to switch seamlessly to Supabase Cloud.
+                </span>
               </div>
             </div>
           </div>
 
+          <div className="kpi-grid">
+            <div className="kpi-card">
+              <div className="kpi-label">Total Bank Assets ({displayCurrency})</div>
+              <div className="kpi-value mono">{showConverted(integrity.assetsCents)}</div>
+              <div className="kpi-meta">Vault Cash + NPCI / FX Clearing</div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-label">Customer Deposit Liabilities</div>
+              <div className="kpi-value mono" style={{ color: 'var(--primary)' }}>
+                {showConverted(integrity.customerDepositsCents)}
+              </div>
+              <div className="kpi-meta">Capital Reserve: <span className="mono">{showConverted(integrity.bankCapitalCents)}</span></div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-label">Settled Transaction Volume</div>
+              <div className="kpi-value mono" style={{ color: 'var(--emerald)' }}>
+                {showConverted(txnStats.settled_volume_cents)}
+              </div>
+              <div className="kpi-meta">{txnStats.total_txns} total txns ({txnStats.pending_count} pending)</div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-label">Fee Income vs Interest Exp</div>
+              <div className="kpi-value mono">
+                {showConverted(integrity.feeIncomeCents - integrity.interestExpenseCents)}
+              </div>
+              <div className="kpi-meta">
+                Fees: <span className="mono">{showConverted(integrity.feeIncomeCents)}</span>
+              </div>
+            </div>
+          </div>
+
+          {integrity.perCurrency?.length > 0 && (
+            <div className="panel">
+              <div className="panel-header">
+                <h3 className="panel-title">Per-Currency Ledger Balance Verification</h3>
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Currency</th>
+                      <th>Journal Entries</th>
+                      <th>Total Debits</th>
+                      <th>Total Credits</th>
+                      <th style={{ textAlign: 'right' }}>Discrepancy</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {integrity.perCurrency.map((row) => (
+                      <tr key={row.currency}>
+                        <td><span className="badge badge-blue mono">{row.currency}</span></td>
+                        <td className="mono">{row.entries}</td>
+                        <td className="mono">{formatCurrency(row.debits, row.currency, numberSystem)}</td>
+                        <td className="mono">{formatCurrency(row.credits, row.currency, numberSystem)}</td>
+                        <td className="mono" style={{ textAlign: 'right', fontWeight: 700, color: row.discrepancy === 0 ? 'var(--emerald)' : 'var(--danger)' }}>
+                          {formatCurrency(row.discrepancy, row.currency, numberSystem)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           <div className="panel">
             <div className="panel-header">
               <h3 className="panel-title">
-                <Building2 size={18} color="#1d4ed8" /> Branch Network Deposit Summary
+                <Building2 size={18} color="#1d4ed8" /> Indian Branch Network (IFSC & SWIFT)
               </h3>
             </div>
             <div className="table-wrap">
@@ -257,9 +358,9 @@ export default function AdminPortal({ activeTab }) {
                     <th>Code</th>
                     <th>Branch Name</th>
                     <th>City</th>
-                    <th>Routing / SWIFT</th>
-                    <th>Customer Accounts</th>
-                    <th style={{ textAlign: 'right' }}>Total Deposits</th>
+                    <th>IFSC / SWIFT</th>
+                    <th>Accounts</th>
+                    <th style={{ textAlign: 'right' }}>Total Deposits ({displayCurrency})</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -269,11 +370,11 @@ export default function AdminPortal({ activeTab }) {
                       <td style={{ fontWeight: 600 }}>{b.name}</td>
                       <td>{b.city}</td>
                       <td className="mono" style={{ fontSize: 12 }}>
-                        {b.routing_number} / {b.swift_code}
+                        {b.ifsc_code} / {b.swift_code}
                       </td>
                       <td className="mono">{b.account_count}</td>
                       <td className="mono" style={{ textAlign: 'right', fontWeight: 700 }}>
-                        {formatCurrency(b.total_deposits_cents)}
+                        {showConverted(b.total_deposits_cents)}
                       </td>
                     </tr>
                   ))}
@@ -299,7 +400,7 @@ export default function AdminPortal({ activeTab }) {
                     <th>User</th>
                     <th>Role</th>
                     <th>Branch</th>
-                    <th>Accounts / Balance</th>
+                    <th>Accounts / Net ({displayCurrency})</th>
                     <th>Status</th>
                     <th style={{ textAlign: 'right' }}>Control</th>
                   </tr>
@@ -312,21 +413,13 @@ export default function AdminPortal({ activeTab }) {
                         <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{u.email}</div>
                       </td>
                       <td>
-                        <span
-                          className={`badge ${
-                            u.role === 'admin'
-                              ? 'badge-purple'
-                              : u.role.startsWith('bank')
-                              ? 'badge-blue'
-                              : 'badge-slate'
-                          }`}
-                        >
+                        <span className={`badge ${u.role === 'admin' ? 'badge-purple' : u.role.startsWith('bank') ? 'badge-blue' : 'badge-slate'}`}>
                           {u.role.replace('_', ' ')}
                         </span>
                       </td>
                       <td style={{ fontSize: 12.5 }}>{u.branch_name || '—'}</td>
                       <td className="mono" style={{ fontSize: 12.5 }}>
-                        {u.role === 'customer' ? `${u.account_count} acc • ${formatCurrency(u.total_balance_cents)}` : 'Staff'}
+                        {u.role === 'customer' ? `${u.account_count} acc • ${showConverted(u.total_balance_cents)}` : 'Staff'}
                       </td>
                       <td>
                         <span className={`badge ${u.status === 'active' ? 'badge-green' : 'badge-red'}`}>
@@ -334,10 +427,7 @@ export default function AdminPortal({ activeTab }) {
                         </span>
                       </td>
                       <td style={{ textAlign: 'right' }}>
-                        <button
-                          className="btn btn-outline btn-sm"
-                          onClick={() => handleToggleUserStatus(u)}
-                        >
+                        <button className="btn btn-outline btn-sm" onClick={() => handleToggleUserStatus(u)}>
                           {u.status === 'active' ? 'Suspend' : 'Activate'}
                         </button>
                       </td>
@@ -363,7 +453,7 @@ export default function AdminPortal({ activeTab }) {
                     required
                     value={staffForm.fullName}
                     onChange={(e) => setStaffForm({ ...staffForm, fullName: e.target.value })}
-                    placeholder="e.g. Sophia Patel"
+                    placeholder="e.g. Siddharth Verma"
                   />
                 </div>
                 <div className="field">
@@ -374,7 +464,7 @@ export default function AdminPortal({ activeTab }) {
                     required
                     value={staffForm.email}
                     onChange={(e) => setStaffForm({ ...staffForm, email: e.target.value })}
-                    placeholder="sophia@meridianbank.com"
+                    placeholder="siddharth@meridianbank.in"
                   />
                 </div>
                 <div className="field">
@@ -391,11 +481,7 @@ export default function AdminPortal({ activeTab }) {
                 <div className="form-grid">
                   <div className="field">
                     <label>Role</label>
-                    <select
-                      className="select"
-                      value={staffForm.role}
-                      onChange={(e) => setStaffForm({ ...staffForm, role: e.target.value })}
-                    >
+                    <select className="select" value={staffForm.role} onChange={(e) => setStaffForm({ ...staffForm, role: e.target.value })}>
                       <option value="bank_teller">Bank Teller</option>
                       <option value="bank_officer">Bank Officer</option>
                       <option value="admin">System Admin</option>
@@ -403,11 +489,7 @@ export default function AdminPortal({ activeTab }) {
                   </div>
                   <div className="field">
                     <label>Assigned Branch</label>
-                    <select
-                      className="select"
-                      value={staffForm.branchId}
-                      onChange={(e) => setStaffForm({ ...staffForm, branchId: e.target.value })}
-                    >
+                    <select className="select" value={staffForm.branchId} onChange={(e) => setStaffForm({ ...staffForm, branchId: e.target.value })}>
                       {branches.map((b) => (
                         <option key={b.id} value={b.id}>{b.code} — {b.city}</option>
                       ))}
@@ -428,13 +510,13 @@ export default function AdminPortal({ activeTab }) {
           <div className="panel">
             <div className="panel-header">
               <h3 className="panel-title">
-                <Sliders size={18} color="#1d4ed8" /> Core Banking Policy & Fee Rules
+                <Sliders size={18} color="#1d4ed8" /> Core Banking Policy (INR Paise)
               </h3>
             </div>
             <div className="panel-body">
               <form onSubmit={handleSaveSettings}>
                 <div className="field">
-                  <label>Standard KYC Daily Transfer Limit (cents — e.g. 1000000 = $10,000)</label>
+                  <label>Standard KYC Daily Limit (INR paise — 10000000 = ₹1,00,000)</label>
                   <input
                     className="input mono"
                     type="number"
@@ -443,7 +525,7 @@ export default function AdminPortal({ activeTab }) {
                   />
                 </div>
                 <div className="field">
-                  <label>Verified KYC Daily Transfer Limit (cents)</label>
+                  <label>Verified KYC Daily Limit (INR paise — 250000000 = ₹25,00,000)</label>
                   <input
                     className="input mono"
                     type="number"
@@ -452,7 +534,7 @@ export default function AdminPortal({ activeTab }) {
                   />
                 </div>
                 <div className="field">
-                  <label>High-Value Officer Approval Threshold (cents — e.g. 2500000 = $25,000)</label>
+                  <label>RTGS / High-Value Officer Approval Threshold (INR paise — 20000000 = ₹2,00,000)</label>
                   <input
                     className="input mono"
                     type="number"
@@ -462,7 +544,7 @@ export default function AdminPortal({ activeTab }) {
                 </div>
                 <div className="form-grid">
                   <div className="field">
-                    <label>Wire Fee (cents)</label>
+                    <label>RTGS / Wire Fee (paise)</label>
                     <input
                       className="input mono"
                       type="number"
@@ -471,7 +553,7 @@ export default function AdminPortal({ activeTab }) {
                     />
                   </div>
                   <div className="field">
-                    <label>Savings APY (bps — 425 = 4.25%)</label>
+                    <label>Savings Rate (bps — 450 = 4.50%)</label>
                     <input
                       className="input mono"
                       type="number"
@@ -481,42 +563,65 @@ export default function AdminPortal({ activeTab }) {
                   </div>
                 </div>
                 <div className="field">
-                  <label>Allow Self-Service Customer Registration</label>
+                  <label>Self-Service Customer Registration</label>
                   <select
                     className="select"
                     value={settingsForm.allow_registrations || 'true'}
                     onChange={(e) => setSettingsForm({ ...settingsForm, allow_registrations: e.target.value })}
                   >
-                    <option value="true">Enabled (Customers can open accounts online)</option>
-                    <option value="false">Paused (Branch onboarding only)</option>
+                    <option value="true">Enabled</option>
+                    <option value="false">Paused</option>
                   </select>
                 </div>
                 <button className="btn btn-primary" style={{ width: '100%' }} disabled={submitting}>
                   Save Global Policy Rules
                 </button>
               </form>
+
+              <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '24px 0' }} />
+
+              <h4 style={{ margin: '0 0 10px', fontSize: 14, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Sparkles size={15} color="#059669" /> Monthly INR Savings Interest Batch
+              </h4>
+              <button className="btn btn-emerald" onClick={handleRunInterestBatch} disabled={submitting}>
+                <Sparkles size={15} /> Run Monthly INR Interest Batch
+              </button>
             </div>
           </div>
 
           <div className="panel">
             <div className="panel-header">
               <h3 className="panel-title">
-                <Sparkles size={18} color="#059669" /> Treasury Batch Operations
+                <Globe2 size={18} color="#059669" /> Multi-Currency FX Rates (INR Base)
               </h3>
             </div>
             <div className="panel-body">
-              <p style={{ fontSize: 13.5, color: 'var(--text-secondary)', marginTop: 0, lineHeight: 1.6 }}>
-                Run the end-of-month Savings Interest Payout job. Calculates 1/12th of the configured{' '}
-                <strong>{((Number(settingsForm.savings_apy_bps) || 425) / 100).toFixed(2)}% APY</strong> across every
-                active Savings account and posts double-entry credits from <span className="mono">GL-INT-EXPENSE</span>.
-              </p>
-              <button className="btn btn-emerald" onClick={handleRunInterestBatch} disabled={submitting}>
-                <Sparkles size={15} /> Run Monthly Savings Interest Batch
-              </button>
+              <form onSubmit={handleSaveFxRates}>
+                <div className="form-grid">
+                  {Object.keys(fxForm)
+                    .filter((c) => c !== 'INR')
+                    .map((code) => (
+                      <div className="field" key={code}>
+                        <label>1 {code} = ? INR (₹)</label>
+                        <input
+                          className="input mono"
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          value={fxForm[code] || ''}
+                          onChange={(e) => setFxForm({ ...fxForm, [code]: e.target.value })}
+                        />
+                      </div>
+                    ))}
+                </div>
+                <button className="btn btn-primary" style={{ width: '100%' }} disabled={submitting}>
+                  Update Live FX Rates
+                </button>
+              </form>
 
               <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '24px 0' }} />
 
-              <h4 style={{ margin: '0 0 12px', fontSize: 14 }}>Register New Bank Branch</h4>
+              <h4 style={{ margin: '0 0 12px', fontSize: 14 }}>Register New Indian Branch</h4>
               <form onSubmit={handleCreateBranch}>
                 <div className="form-grid">
                   <div className="field">
@@ -537,7 +642,7 @@ export default function AdminPortal({ activeTab }) {
                       required
                       value={branchForm.city}
                       onChange={(e) => setBranchForm({ ...branchForm, city: e.target.value })}
-                      placeholder="Austin, TX"
+                      placeholder="Hyderabad, TS"
                     />
                   </div>
                 </div>
@@ -548,18 +653,18 @@ export default function AdminPortal({ activeTab }) {
                     required
                     value={branchForm.name}
                     onChange={(e) => setBranchForm({ ...branchForm, name: e.target.value })}
-                    placeholder="Texas Innovation Branch"
+                    placeholder="HITEC City Branch"
                   />
                 </div>
                 <div className="form-grid">
                   <div className="field">
-                    <label>Routing Number *</label>
+                    <label>IFSC Code *</label>
                     <input
                       className="input mono"
                       required
-                      value={branchForm.routingNumber}
-                      onChange={(e) => setBranchForm({ ...branchForm, routingNumber: e.target.value })}
-                      placeholder="111000614"
+                      value={branchForm.ifscCode}
+                      onChange={(e) => setBranchForm({ ...branchForm, ifscCode: e.target.value })}
+                      placeholder="MRID0000004"
                     />
                   </div>
                   <div className="field">

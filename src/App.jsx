@@ -16,7 +16,7 @@ import {
   ShieldCheck,
   UserCheck
 } from 'lucide-react';
-import { apiFetch, getStoredToken, setStoredToken } from './api';
+import { apiFetch, CURRENCY_LIST, getStoredToken, setStoredToken } from './api';
 import AuthView from './components/AuthView';
 import CustomerPortal from './components/CustomerPortal';
 import BankPortal from './components/BankPortal';
@@ -26,22 +26,22 @@ import ReceiptModal from './components/ReceiptModal';
 const PORTAL_NAV = {
   customer: [
     { id: 'overview', label: 'Accounts Overview', icon: LayoutDashboard },
-    { id: 'deposit', label: 'Add Money', icon: PlusCircle },
-    { id: 'transfer', label: 'Transfer Money', icon: Send },
-    { id: 'cards', label: 'Virtual Cards & Payees', icon: CreditCard },
+    { id: 'deposit', label: 'Add Money (UPI/IMPS)', icon: PlusCircle },
+    { id: 'transfer', label: 'Transfer & FX', icon: Send },
+    { id: 'cards', label: 'RuPay Cards & Payees', icon: CreditCard },
     { id: 'history', label: 'Statements & Ledger', icon: FileText }
   ],
   bank: [
     { id: 'overview', label: 'Treasury & GL Overview', icon: LayoutDashboard },
     { id: 'teller', label: 'Teller Cash Desk', icon: Banknote },
-    { id: 'approvals', label: 'Wire Approval Queue', icon: ShieldAlert, badgeKey: 'pending' },
+    { id: 'approvals', label: 'RTGS Approval Queue', icon: ShieldAlert, badgeKey: 'pending' },
     { id: 'customers', label: 'Customers & KYC', icon: Users },
     { id: 'transactions', label: 'All Bank Transactions', icon: FileText }
   ],
   admin: [
-    { id: 'overview', label: 'Core Health & GL Audit', icon: LayoutDashboard },
+    { id: 'overview', label: 'Core Health, Supabase & GL', icon: LayoutDashboard },
     { id: 'users', label: 'Staff & User Access', icon: Users },
-    { id: 'settings', label: 'Banking Rules & Batch', icon: Sliders },
+    { id: 'settings', label: 'Rules, FX Rates & Batch', icon: Sliders },
     { id: 'audit', label: 'Audit Logs', icon: ScrollText }
   ]
 };
@@ -59,8 +59,19 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('overview');
   const [receiptTxnId, setReceiptTxnId] = useState(null);
   const [pendingBadge, setPendingBadge] = useState(0);
+  const [dbMode, setDbMode] = useState('local_sqlite');
+
+  // Primary INR currency + multi-currency display format switcher
+  const [displayCurrency, setDisplayCurrency] = useState('INR');
+  const [numberSystem, setNumberSystem] = useState('indian'); // 'indian' (1,00,000) | 'intl' (100,000)
 
   useEffect(() => {
+    apiFetch('/api/health')
+      .then((h) => {
+        if (h.dbMode) setDbMode(h.dbMode);
+      })
+      .catch(() => {});
+
     const token = getStoredToken();
     if (!token) {
       setBooting(false);
@@ -98,7 +109,7 @@ export default function App() {
   if (booting) {
     return (
       <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', color: '#64748b' }}>
-        Connecting to Meridian Core Banking Ledger...
+        Connecting to Meridian India Core Banking Ledger...
       </div>
     );
   }
@@ -124,6 +135,8 @@ export default function App() {
     .slice(0, 2)
     .toUpperCase();
 
+  const isSupabase = dbMode === 'supabase_postgres' || dbMode === 'supabase_client';
+
   return (
     <div className="app-layout">
       <aside className="sidebar">
@@ -132,8 +145,8 @@ export default function App() {
             <Landmark size={20} />
           </div>
           <div>
-            <div className="brand-name" style={{ fontSize: 16 }}>Meridian Bank</div>
-            <div className="brand-sub" style={{ fontSize: 10 }}>Core Simulation</div>
+            <div className="brand-name" style={{ fontSize: 16 }}>Meridian India</div>
+            <div className="brand-sub" style={{ fontSize: 10 }}>INR Core Banking</div>
           </div>
         </div>
 
@@ -217,11 +230,36 @@ export default function App() {
           <div>
             <h2>{activeNav.label}</h2>
             <div className="topbar-sub">
-              {portalLabel} • Signed in as <span className="mono">{user.email}</span>
+              {portalLabel} • <span className="mono">{user.email}</span>
             </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span className="badge badge-green">Core Ledger Online</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <select
+              className="select"
+              style={{ width: 175, padding: '6px 10px', fontSize: 12.5 }}
+              value={displayCurrency}
+              onChange={(e) => setDisplayCurrency(e.target.value)}
+              title="Display Consolidated Currency"
+            >
+              {CURRENCY_LIST.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.code} ({c.symbol}) {c.primary ? '— Primary' : ''}
+                </option>
+              ))}
+            </select>
+            <select
+              className="select"
+              style={{ width: 155, padding: '6px 10px', fontSize: 12.5 }}
+              value={numberSystem}
+              onChange={(e) => setNumberSystem(e.target.value)}
+              title="Numbering Format"
+            >
+              <option value="indian">Indian (1,00,000)</option>
+              <option value="intl">Intl (100,000)</option>
+            </select>
+            <span className={`badge ${isSupabase ? 'badge-green' : 'badge-amber'}`}>
+              {isSupabase ? 'Supabase Cloud' : 'Local SQLite'}
+            </span>
           </div>
         </header>
 
@@ -232,6 +270,8 @@ export default function App() {
               activeTab={activeTab}
               setActiveTab={setActiveTab}
               onOpenReceipt={(id) => setReceiptTxnId(id)}
+              displayCurrency={displayCurrency}
+              numberSystem={numberSystem}
             />
           )}
           {portal === 'bank' && (
@@ -241,10 +281,16 @@ export default function App() {
               setActiveTab={setActiveTab}
               onOpenReceipt={(id) => setReceiptTxnId(id)}
               onBadgeUpdate={setPendingBadge}
+              displayCurrency={displayCurrency}
+              numberSystem={numberSystem}
             />
           )}
           {portal === 'admin' && (
-            <AdminPortal activeTab={activeTab} />
+            <AdminPortal
+              activeTab={activeTab}
+              displayCurrency={displayCurrency}
+              numberSystem={numberSystem}
+            />
           )}
         </main>
       </div>
@@ -252,6 +298,7 @@ export default function App() {
       <ReceiptModal
         transactionId={receiptTxnId}
         onClose={() => setReceiptTxnId(null)}
+        numberSystem={numberSystem}
       />
     </div>
   );

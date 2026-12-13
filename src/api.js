@@ -1,3 +1,27 @@
+import {
+  CURRENCY_LIST,
+  CURRENCIES,
+  getCurrencyMeta,
+  getMinorFactor,
+  toMinorUnits,
+  toMajorUnits,
+  convertMinor,
+  formatMoney,
+  formatIndianShort
+} from '../shared/currencies.js';
+
+export {
+  CURRENCY_LIST,
+  CURRENCIES,
+  getCurrencyMeta,
+  getMinorFactor,
+  toMinorUnits,
+  toMajorUnits,
+  convertMinor,
+  formatMoney,
+  formatIndianShort
+};
+
 const TOKEN_KEY = 'meridian_bank_token';
 
 export function getStoredToken() {
@@ -34,12 +58,8 @@ export async function apiFetch(path, options = {}) {
   return data;
 }
 
-export function formatCurrency(cents) {
-  const num = (Number(cents) || 0) / 100;
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: 'USD'
-  }).format(num);
+export function formatCurrency(minorAmount, currencyCode = 'INR', numberSystem = 'indian') {
+  return formatMoney(minorAmount, currencyCode, numberSystem);
 }
 
 export function formatAccountNumber(accNum) {
@@ -57,9 +77,9 @@ export function formatCardNumber(cardNum, reveal = false) {
 
 export function formatDateTime(iso) {
   if (!iso) return '—';
-  return new Date(iso).toLocaleString('en-US', {
+  return new Date(iso).toLocaleString('en-IN', {
+    day: '2-digit',
     month: 'short',
-    day: 'numeric',
     year: 'numeric',
     hour: '2-digit',
     minute: '2-digit'

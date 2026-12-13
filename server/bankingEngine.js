@@ -1,63 +1,127 @@
+import { store, withTransaction } from './store.js';
 import {
-  db,
   generateReferenceId,
   postDoubleEntry,
-  writeAuditLog
+  writeAuditLog,
+  ensureFxClearingAccount,
+  ensureCurrencyClearingAndVault
 } from './db.js';
+import {
+  convertMinor,
+  formatMoney,
+  getCurrencyMeta,
+  getRateToInr,
+  toMajorUnits
+} from '../shared/currencies.js';
 
-export function getSettingsMap() {
-  const rows = db.prepare('SELECT key, value, description, updated_at FROM bank_settings').all();
+export async function getFxRatesMap(txStore = store) {
+  const rows = await txStore.findMany('fx_rates', {}, { orderBy: 'currency_code', ascending: true });
+  const map = { INR: 1.0 };
+  for (const r of rows) {
+    map[r.currency_code] = Number(r.rate_to_inr);
+  }
+  return { rows, map };
+}
+
+export async function getSettingsMap(txStore = store) {
+  const rows = await txStore.findMany('bank_settings', {}, { orderBy: 'key', ascending: true });
   const map = {};
   for (const r of rows) {
     map[r.key] = r.value;
   }
   return {
     rows,
-    defaultDailyLimitCents: Number(map.default_daily_limit_cents || 1000000),
-    verifiedDailyLimitCents: Number(map.verified_daily_limit_cents || 10000000),
-    highValueThresholdCents: Number(map.high_value_threshold_cents || 2500000),
-    wireFeeCents: Number(map.wire_fee_cents || 1500),
-    savingsApyBps: Number(map.savings_apy_bps || 425),
+    primaryCurrency: map.primary_currency || 'INR',
+    defaultDailyLimitCents: Number(map.default_daily_limit_cents || 10000000), // ₹1,00,000
+    verifiedDailyLimitCents: Number(map.verified_daily_limit_cents || 250000000), // ₹25,00,000
+    highValueThresholdCents: Number(map.high_value_threshold_cents || 20000000), // ₹2,00,000
+    wireFeeCents: Number(map.wire_fee_cents || 2500), // ₹25.00
+    savingsApyBps: Number(map.savings_apy_bps || 450), // 4.50%
     allowRegistrations: (map.allow_registrations || 'true') === 'true'
   };
 }
 
-function getGLAccount(accountNumber) {
-  const acc = db.prepare('SELECT * FROM accounts WHERE account_number = ? AND is_internal_gl = 1').get(accountNumber);
+async function getGLAccount(txStore, accountNumber) {
+  const acc = await txStore.findOne('accounts', { account_number: accountNumber, is_internal_gl: 1 });
   if (!acc) throw new Error(`Missing internal GL account: ${accountNumber}`);
   return acc;
 }
 
-function getTodayTransferTotalCents(accountId) {
+async function ensureFeeIncomeAccount(txStore, currency) {
+  const code = getCurrencyMeta(currency).code;
+  const num = code === 'INR' ? 'GL-FEE-INCOME' : `GL-FEE-INCOME-${code}`;
+  let acc = await txStore.findOne('accounts', { account_number: num, is_internal_gl: 1 });
+  if (!acc) {
+    acc = await txStore.insert('accounts', {
+      user_id: null,
+      branch_id: 1,
+      account_number: num,
+      account_type: 'gl_income',
+      account_name: `RTGS / FX Fee Revenue (${code})`,
+      currency: code,
+      balance_cents: 0,
+      available_cents: 0,
+      status: 'active',
+      daily_limit_cents: 999999999999,
+      is_internal_gl: 1,
+      created_at: new Date().toISOString()
+    });
+  }
+  return acc;
+}
+
+async function ensureCurrencyVaultAccount(txStore, currency) {
+  const code = getCurrencyMeta(currency).code;
+  const num = code === 'INR' ? 'GL-CASH-VAULT' : `GL-CASH-VAULT-${code}`;
+  let acc = await txStore.findOne('accounts', { account_number: num, is_internal_gl: 1 });
+  if (!acc) {
+    acc = await txStore.insert('accounts', {
+      user_id: null,
+      branch_id: 1,
+      account_number: num,
+      account_type: 'gl_asset',
+      account_name: `Branch Cash Vault (${code})`,
+      currency: code,
+      balance_cents: 0,
+      available_cents: 0,
+      status: 'active',
+      daily_limit_cents: 999999999999,
+      is_internal_gl: 1,
+      created_at: new Date().toISOString()
+    });
+  }
+  return acc;
+}
+
+export async function getTodayTransferTotalCents(txStore, accountId) {
   const todayPrefix = new Date().toISOString().slice(0, 10);
-  const row = db.prepare(`
-    SELECT COALESCE(SUM(amount_cents), 0) AS total
-    FROM transactions
-    WHERE from_account_id = ?
-      AND status IN ('completed', 'pending_review')
-      AND type IN ('internal_transfer', 'wire_transfer', 'withdrawal')
-      AND created_at LIKE ?
-  `).get(accountId, `${todayPrefix}%`);
-  return Number(row?.total || 0);
+  const txns = await txStore.findMany('transactions', { from_account_id: accountId });
+  let sum = 0;
+  for (const t of txns) {
+    if (
+      ['completed', 'pending_review'].includes(t.status) &&
+      ['internal_transfer', 'wire_transfer', 'fx_transfer', 'withdrawal'].includes(t.type) &&
+      String(t.created_at).startsWith(todayPrefix)
+    ) {
+      sum += Number(t.amount_cents || 0);
+    }
+  }
+  return sum;
 }
 
 /**
- * Customer self-service Add Money (ACH / External Card Top-Up)
+ * Customer self-service Add Money (UPI / IMPS / NetBanking / Card / SWIFT) in Account's Currency
  */
-export function addMoney({ actorUser, accountId, amountCents, rail = 'ACH', description = '' }) {
+export async function addMoney({ actorUser, accountId, amountCents, rail = 'UPI', description = '' }) {
   if (!Number.isInteger(amountCents) || amountCents <= 0) {
-    throw new Error('Deposit amount must be a positive integer in cents');
-  }
-  if (amountCents > 50000000) {
-    throw new Error('Single self-service deposit cannot exceed $500,000.00');
+    throw new Error('Deposit amount must be a positive integer in minor units');
   }
 
-  const allowedRails = ['ACH', 'CARD', 'EXTERNAL_BANK'];
-  const normalizedRail = allowedRails.includes(rail) ? rail : 'ACH';
+  const allowedRails = ['UPI', 'IMPS', 'NETBANKING', 'CARD', 'ACH', 'SWIFT'];
+  const normalizedRail = allowedRails.includes(rail) ? rail : 'UPI';
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const account = db.prepare('SELECT * FROM accounts WHERE id = ? AND is_internal_gl = 0').get(accountId);
+  return await withTransaction(async (tx) => {
+    const account = await tx.findOne('accounts', { id: accountId, is_internal_gl: 0 });
     if (!account) throw new Error('Account not found');
     if (account.user_id !== actorUser.id && actorUser.role === 'customer') {
       throw new Error('Unauthorized access to this account');
@@ -66,47 +130,62 @@ export function addMoney({ actorUser, accountId, amountCents, rail = 'ACH', desc
       throw new Error(`Cannot deposit into a ${account.status} account`);
     }
 
-    const clearingAcc = getGLAccount('GL-EXT-CLEARING');
+    const { map: fxMap } = await getFxRatesMap(tx);
+    const inrEquiv = convertMinor(amountCents, account.currency, 'INR', fxMap);
+    if (inrEquiv > 500000000) {
+      throw new Error('Single self-service deposit cannot exceed ₹50,00,000 equivalent');
+    }
+
+    const clearingAcc = await ensureCurrencyClearingAndVault(tx, account.currency);
     const now = new Date().toISOString();
     const referenceId = generateReferenceId('DEP');
-    const finalDesc = description?.trim() || `Add Money via ${normalizedRail === 'CARD' ? 'Debit Card' : normalizedRail === 'EXTERNAL_BANK' ? 'External Bank Link' : 'ACH Instant Transfer'}`;
+    const finalDesc = description?.trim() || `Add Money via ${normalizedRail} (${account.currency})`;
 
-    const txnRes = db.prepare(`
-      INSERT INTO transactions (reference_id, type, rail, from_account_id, to_account_id, amount_cents, fee_cents, status, description, initiated_by_user_id, created_at, settled_at)
-      VALUES (?, 'deposit', ?, ?, ?, ?, 0, 'completed', ?, ?, ?, ?)
-    `).run(referenceId, normalizedRail, clearingAcc.id, account.id, amountCents, finalDesc, actorUser.id, now, now);
+    const txn = await tx.insert('transactions', {
+      reference_id: referenceId,
+      type: 'deposit',
+      rail: normalizedRail,
+      from_account_id: clearingAcc.id,
+      to_account_id: account.id,
+      currency: account.currency,
+      amount_cents: amountCents,
+      target_currency: account.currency,
+      target_amount_cents: amountCents,
+      fx_rate: 1.0,
+      fee_cents: 0,
+      status: 'completed',
+      description: finalDesc,
+      initiated_by_user_id: actorUser.id,
+      created_at: now,
+      settled_at: now
+    });
 
-    const transactionId = Number(txnRes.lastInsertRowid);
-    postDoubleEntry({
-      transactionId,
+    await postDoubleEntry(tx, {
+      transactionId: txn.id,
       debitAccountId: clearingAcc.id,
       creditAccountId: account.id,
       amountCents,
       createdAt: now
     });
 
-    writeAuditLog({
+    await writeAuditLog(tx, {
       actorUserId: actorUser.id,
       actorEmail: actorUser.email,
       actorRole: actorUser.role,
       action: 'CUSTOMER_DEPOSIT',
       targetType: 'account',
       targetId: account.account_number,
-      details: `Added $${(amountCents / 100).toFixed(2)} via ${normalizedRail} (${referenceId})`
+      details: `Added ${formatMoney(amountCents, account.currency)} via ${normalizedRail} (${referenceId})`
     });
 
-    db.exec('COMMIT');
-    return db.prepare('SELECT * FROM transactions WHERE id = ?').get(transactionId);
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+    return txn;
+  });
 }
 
 /**
- * Customer Account-to-Account or Wire Transfer
+ * Customer Account-to-Account, IMPS/NEFT/RTGS, or Cross-Currency FX Transfer
  */
-export function transferMoney({ actorUser, fromAccountId, toAccountNumber, amountCents, rail = 'INTERNAL', description = '' }) {
+export async function transferMoney({ actorUser, fromAccountId, toAccountNumber, amountCents, rail = 'IMPS', description = '' }) {
   if (!Number.isInteger(amountCents) || amountCents <= 0) {
     throw new Error('Transfer amount must be positive');
   }
@@ -114,14 +193,11 @@ export function transferMoney({ actorUser, fromAccountId, toAccountNumber, amoun
   const cleanTargetNumber = String(toAccountNumber || '').replace(/\s+/g, '');
   if (!cleanTargetNumber) throw new Error('Recipient account number is required');
 
-  const settings = getSettingsMap();
-  const isWire = rail === 'WIRE';
-  const feeCents = isWire ? settings.wireFeeCents : 0;
-  const totalDebitCents = amountCents + feeCents;
+  return await withTransaction(async (tx) => {
+    const settings = await getSettingsMap(tx);
+    const { map: fxMap } = await getFxRatesMap(tx);
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const fromAcc = db.prepare('SELECT * FROM accounts WHERE id = ? AND is_internal_gl = 0').get(fromAccountId);
+    const fromAcc = await tx.findOne('accounts', { id: fromAccountId, is_internal_gl: 0 });
     if (!fromAcc) throw new Error('Source account not found');
     if (actorUser.role === 'customer' && fromAcc.user_id !== actorUser.id) {
       throw new Error('Unauthorized source account');
@@ -130,63 +206,112 @@ export function transferMoney({ actorUser, fromAccountId, toAccountNumber, amoun
       throw new Error(`Source account is ${fromAcc.status}. Transfers are blocked.`);
     }
 
-    const toAcc = db.prepare('SELECT * FROM accounts WHERE account_number = ? AND is_internal_gl = 0').get(cleanTargetNumber);
+    const toAcc = await tx.findOne('accounts', { account_number: cleanTargetNumber, is_internal_gl: 0 });
     if (!toAcc) throw new Error('Recipient account number not found');
     if (toAcc.id === fromAcc.id) throw new Error('Cannot transfer to the exact same account');
     if (toAcc.status !== 'active') {
       throw new Error(`Recipient account is currently ${toAcc.status} and cannot receive funds`);
     }
 
-    if (fromAcc.available_cents < totalDebitCents) {
-      throw new Error(`Insufficient available funds. Required: $${(totalDebitCents / 100).toFixed(2)}, Available: $${(fromAcc.available_cents / 100).toFixed(2)}`);
+    const isCrossCurrency = fromAcc.currency !== toAcc.currency;
+    const isWireOrRtgs = rail === 'RTGS' || rail === 'WIRE' || rail === 'SWIFT';
+    const feeCents = isWireOrRtgs
+      ? convertMinor(settings.wireFeeCents, 'INR', fromAcc.currency, fxMap)
+      : 0;
+    const totalDebitCents = amountCents + feeCents;
+
+    if (Number(fromAcc.available_cents) < totalDebitCents) {
+      throw new Error(
+        `Insufficient available funds. Required: ${formatMoney(totalDebitCents, fromAcc.currency)}, Available: ${formatMoney(fromAcc.available_cents, fromAcc.currency)}`
+      );
     }
 
-    const todayUsed = getTodayTransferTotalCents(fromAcc.id);
-    if (todayUsed + amountCents > fromAcc.daily_limit_cents) {
-      const remaining = Math.max(0, fromAcc.daily_limit_cents - todayUsed);
-      throw new Error(`Daily transfer limit exceeded. Remaining daily allowance: $${(remaining / 100).toFixed(2)}`);
+    const todayUsed = await getTodayTransferTotalCents(tx, fromAcc.id);
+    if (todayUsed + amountCents > Number(fromAcc.daily_limit_cents)) {
+      const remaining = Math.max(0, Number(fromAcc.daily_limit_cents) - todayUsed);
+      throw new Error(`Daily transfer limit exceeded. Remaining allowance: ${formatMoney(remaining, fromAcc.currency)}`);
     }
 
+    const targetAmountCents = isCrossCurrency
+      ? convertMinor(amountCents, fromAcc.currency, toAcc.currency, fxMap)
+      : amountCents;
+
+    if (targetAmountCents <= 0) {
+      throw new Error('Converted target amount is too small to settle');
+    }
+
+    const fxRate = isCrossCurrency
+      ? Number((getRateToInr(fromAcc.currency, fxMap) / getRateToInr(toAcc.currency, fxMap)).toFixed(6))
+      : 1.0;
+
+    const inrEquivCents = convertMinor(amountCents, fromAcc.currency, 'INR', fxMap);
     const isOwnAccountTransfer = fromAcc.user_id === toAcc.user_id;
-    const requiresOfficerReview = !isOwnAccountTransfer && amountCents >= settings.highValueThresholdCents;
+    const requiresOfficerReview = !isOwnAccountTransfer && inrEquivCents >= settings.highValueThresholdCents;
     const status = requiresOfficerReview ? 'pending_review' : 'completed';
-    const txnType = isWire ? 'wire_transfer' : 'internal_transfer';
-    const now = new Date().toISOString();
-    const referenceId = generateReferenceId(isWire ? 'WIR' : 'TXN');
-    const finalDesc = description?.trim() || (isOwnAccountTransfer ? 'Own Account Transfer' : `Transfer to ${toAcc.account_number}`);
 
-    const txnRes = db.prepare(`
-      INSERT INTO transactions (reference_id, type, rail, from_account_id, to_account_id, amount_cents, fee_cents, status, description, initiated_by_user_id, created_at, settled_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      referenceId,
-      txnType,
-      isWire ? 'WIRE' : 'INTERNAL',
-      fromAcc.id,
-      toAcc.id,
-      amountCents,
-      feeCents,
+    const txnType = isCrossCurrency ? 'fx_transfer' : isWireOrRtgs ? 'wire_transfer' : 'internal_transfer';
+    const normalizedRail = isCrossCurrency ? 'SWIFT_FX' : rail || 'IMPS';
+    const now = new Date().toISOString();
+    const referenceId = generateReferenceId(isCrossCurrency ? 'FXT' : isWireOrRtgs ? 'RTG' : 'TXN');
+    const finalDesc =
+      description?.trim() ||
+      (isCrossCurrency
+        ? `FX Transfer (${fromAcc.currency} → ${toAcc.currency} @ ${fxRate})`
+        : isOwnAccountTransfer
+        ? 'Self Account Transfer'
+        : `Transfer to ${toAcc.account_number}`);
+
+    const txn = await tx.insert('transactions', {
+      reference_id: referenceId,
+      type: txnType,
+      rail: normalizedRail,
+      from_account_id: fromAcc.id,
+      to_account_id: toAcc.id,
+      currency: fromAcc.currency,
+      amount_cents: amountCents,
+      target_currency: toAcc.currency,
+      target_amount_cents: targetAmountCents,
+      fx_rate: fxRate,
+      fee_cents: feeCents,
       status,
-      finalDesc,
-      actorUser.id,
-      now,
-      status === 'completed' ? now : null
-    );
-    const transactionId = Number(txnRes.lastInsertRowid);
+      description: finalDesc,
+      initiated_by_user_id: actorUser.id,
+      created_at: now,
+      settled_at: status === 'completed' ? now : null
+    });
 
     if (status === 'completed') {
-      postDoubleEntry({
-        transactionId,
-        debitAccountId: fromAcc.id,
-        creditAccountId: toAcc.id,
-        amountCents,
-        createdAt: now
-      });
+      if (isCrossCurrency) {
+        const fxFromGL = await ensureFxClearingAccount(tx, fromAcc.currency);
+        const fxToGL = await ensureFxClearingAccount(tx, toAcc.currency);
+        await postDoubleEntry(tx, {
+          transactionId: txn.id,
+          debitAccountId: fromAcc.id,
+          creditAccountId: fxFromGL.id,
+          amountCents,
+          createdAt: now
+        });
+        await postDoubleEntry(tx, {
+          transactionId: txn.id,
+          debitAccountId: fxToGL.id,
+          creditAccountId: toAcc.id,
+          amountCents: targetAmountCents,
+          createdAt: now
+        });
+      } else {
+        await postDoubleEntry(tx, {
+          transactionId: txn.id,
+          debitAccountId: fromAcc.id,
+          creditAccountId: toAcc.id,
+          amountCents,
+          createdAt: now
+        });
+      }
 
       if (feeCents > 0) {
-        const feeAcc = getGLAccount('GL-FEE-INCOME');
-        postDoubleEntry({
-          transactionId,
+        const feeAcc = await ensureFeeIncomeAccount(tx, fromAcc.currency);
+        await postDoubleEntry(tx, {
+          transactionId: txn.id,
           debitAccountId: fromAcc.id,
           creditAccountId: feeAcc.id,
           amountCents: feeCents,
@@ -194,32 +319,29 @@ export function transferMoney({ actorUser, fromAccountId, toAccountNumber, amoun
         });
       }
     } else {
-      // Hold available funds while awaiting Bank Officer review
-      db.prepare('UPDATE accounts SET available_cents = available_cents - ? WHERE id = ?').run(totalDebitCents, fromAcc.id);
+      await tx.update('accounts', { id: fromAcc.id }, {
+        available_cents: Number(fromAcc.available_cents) - totalDebitCents
+      });
     }
 
-    writeAuditLog({
+    await writeAuditLog(tx, {
       actorUserId: actorUser.id,
       actorEmail: actorUser.email,
       actorRole: actorUser.role,
       action: requiresOfficerReview ? 'HIGH_VALUE_TRANSFER_QUEUED' : 'TRANSFER_EXECUTED',
       targetType: 'transaction',
       targetId: referenceId,
-      details: `${fromAcc.account_number} -> ${toAcc.account_number} $${(amountCents / 100).toFixed(2)} (fee $${(feeCents / 100).toFixed(2)}) [${status}]`
+      details: `${fromAcc.account_number} (${formatMoney(amountCents, fromAcc.currency)}) -> ${toAcc.account_number} (${formatMoney(targetAmountCents, toAcc.currency)}) [${status}]`
     });
 
-    db.exec('COMMIT');
-    return db.prepare('SELECT * FROM transactions WHERE id = ?').get(transactionId);
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+    return txn;
+  });
 }
 
 /**
  * Bank Teller Over-the-Counter Cash Deposit or Withdrawal
  */
-export function tellerCashOperation({ actorUser, accountNumber, operation, amountCents, description = '' }) {
+export async function tellerCashOperation({ actorUser, accountNumber, operation, amountCents, description = '' }) {
   if (!Number.isInteger(amountCents) || amountCents <= 0) {
     throw new Error('Amount must be positive');
   }
@@ -229,17 +351,16 @@ export function tellerCashOperation({ actorUser, accountNumber, operation, amoun
 
   const cleanAccNum = String(accountNumber || '').replace(/\s+/g, '');
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const account = db.prepare('SELECT * FROM accounts WHERE account_number = ? AND is_internal_gl = 0').get(cleanAccNum);
+  return await withTransaction(async (tx) => {
+    const account = await tx.findOne('accounts', { account_number: cleanAccNum, is_internal_gl: 0 });
     if (!account) throw new Error('Customer account not found');
     if (account.status !== 'active') {
       throw new Error(`Account is ${account.status}. Teller transaction denied.`);
     }
 
-    const vaultAcc = getGLAccount('GL-CASH-VAULT');
-    if (operation === 'withdrawal' && account.available_cents < amountCents) {
-      throw new Error(`Insufficient funds for cash withdrawal. Available: $${(account.available_cents / 100).toFixed(2)}`);
+    const vaultAcc = await ensureCurrencyVaultAccount(tx, account.currency);
+    if (operation === 'withdrawal' && Number(account.available_cents) < amountCents) {
+      throw new Error(`Insufficient funds. Available: ${formatMoney(account.available_cents, account.currency)}`);
     }
 
     const now = new Date().toISOString();
@@ -247,179 +368,199 @@ export function tellerCashOperation({ actorUser, accountNumber, operation, amoun
     const referenceId = generateReferenceId(isDeposit ? 'TDP' : 'TWD');
     const finalDesc = description?.trim() || `Branch Cash ${isDeposit ? 'Deposit' : 'Withdrawal'} (Teller: ${actorUser.full_name})`;
 
-    const txnRes = db.prepare(`
-      INSERT INTO transactions (reference_id, type, rail, from_account_id, to_account_id, amount_cents, fee_cents, status, description, initiated_by_user_id, reviewed_by_user_id, created_at, settled_at)
-      VALUES (?, ?, 'CASH_TELLER', ?, ?, ?, 0, 'completed', ?, ?, ?, ?, ?)
-    `).run(
-      referenceId,
-      isDeposit ? 'teller_deposit' : 'teller_withdrawal',
-      isDeposit ? vaultAcc.id : account.id,
-      isDeposit ? account.id : vaultAcc.id,
-      amountCents,
-      finalDesc,
-      actorUser.id,
-      actorUser.id,
-      now,
-      now
-    );
+    const txn = await tx.insert('transactions', {
+      reference_id: referenceId,
+      type: isDeposit ? 'teller_deposit' : 'teller_withdrawal',
+      rail: 'CASH_TELLER',
+      from_account_id: isDeposit ? vaultAcc.id : account.id,
+      to_account_id: isDeposit ? account.id : vaultAcc.id,
+      currency: account.currency,
+      amount_cents: amountCents,
+      target_currency: account.currency,
+      target_amount_cents: amountCents,
+      fx_rate: 1.0,
+      fee_cents: 0,
+      status: 'completed',
+      description: finalDesc,
+      initiated_by_user_id: actorUser.id,
+      reviewed_by_user_id: actorUser.id,
+      created_at: now,
+      settled_at: now
+    });
 
-    const transactionId = Number(txnRes.lastInsertRowid);
-    postDoubleEntry({
-      transactionId,
+    await postDoubleEntry(tx, {
+      transactionId: txn.id,
       debitAccountId: isDeposit ? vaultAcc.id : account.id,
       creditAccountId: isDeposit ? account.id : vaultAcc.id,
       amountCents,
       createdAt: now
     });
 
-    writeAuditLog({
+    await writeAuditLog(tx, {
       actorUserId: actorUser.id,
       actorEmail: actorUser.email,
       actorRole: actorUser.role,
       action: isDeposit ? 'TELLER_CASH_DEPOSIT' : 'TELLER_CASH_WITHDRAWAL',
       targetType: 'account',
       targetId: account.account_number,
-      details: `${isDeposit ? 'Deposited' : 'Withdrew'} $${(amountCents / 100).toFixed(2)} (${referenceId})`
+      details: `${isDeposit ? 'Deposited' : 'Withdrew'} ${formatMoney(amountCents, account.currency)} (${referenceId})`
     });
 
-    db.exec('COMMIT');
-    return db.prepare('SELECT * FROM transactions WHERE id = ?').get(transactionId);
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+    return txn;
+  });
 }
 
 /**
  * Bank Officer approves or rejects a pending_review high-value transfer
  */
-export function reviewPendingTransaction({ actorUser, transactionId, decision, note = '' }) {
+export async function reviewPendingTransaction({ actorUser, transactionId, decision, note = '' }) {
   if (!['approve', 'reject'].includes(decision)) {
     throw new Error('Decision must be approve or reject');
   }
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const txn = db.prepare('SELECT * FROM transactions WHERE id = ?').get(transactionId);
+  return await withTransaction(async (tx) => {
+    const txn = await tx.findOne('transactions', { id: transactionId });
     if (!txn) throw new Error('Transaction not found');
     if (txn.status !== 'pending_review') {
       throw new Error(`Transaction is already ${txn.status}`);
     }
 
-    const fromAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(txn.from_account_id);
-    const toAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(txn.to_account_id);
-    const totalHold = txn.amount_cents + txn.fee_cents;
+    const fromAcc = await tx.findOne('accounts', { id: txn.from_account_id });
+    const toAcc = await tx.findOne('accounts', { id: txn.to_account_id });
+    const totalHold = Number(txn.amount_cents) + Number(txn.fee_cents);
     const now = new Date().toISOString();
 
-    // Release temporary hold first so postDoubleEntry or rejection leaves available_cents exact
-    db.prepare('UPDATE accounts SET available_cents = available_cents + ? WHERE id = ?').run(totalHold, fromAcc.id);
+    // Release temporary hold first
+    await tx.update('accounts', { id: fromAcc.id }, {
+      available_cents: Number(fromAcc.available_cents) + totalHold
+    });
 
     if (decision === 'reject') {
-      db.prepare(`
-        UPDATE transactions
-        SET status = 'rejected', reviewed_by_user_id = ?, review_note = ?, settled_at = ?
-        WHERE id = ?
-      `).run(actorUser.id, note || 'Rejected by Bank Compliance Officer', now, txn.id);
+      await tx.update('transactions', { id: txn.id }, {
+        status: 'rejected',
+        reviewed_by_user_id: actorUser.id,
+        review_note: note || 'Rejected by Bank Compliance Officer',
+        settled_at: now
+      });
 
-      writeAuditLog({
+      await writeAuditLog(tx, {
         actorUserId: actorUser.id,
         actorEmail: actorUser.email,
         actorRole: actorUser.role,
         action: 'TRANSFER_REJECTED',
         targetType: 'transaction',
         targetId: txn.reference_id,
-        details: `Rejected $${(txn.amount_cents / 100).toFixed(2)} from ${fromAcc.account_number}. Note: ${note || 'N/A'}`
+        details: `Rejected ${formatMoney(txn.amount_cents, txn.currency)} from ${fromAcc.account_number}`
       });
     } else {
       if (fromAcc.status !== 'active' || toAcc.status !== 'active') {
         throw new Error('Cannot settle transfer because one of the accounts is no longer active');
       }
 
-      postDoubleEntry({
-        transactionId: txn.id,
-        debitAccountId: fromAcc.id,
-        creditAccountId: toAcc.id,
-        amountCents: txn.amount_cents,
-        createdAt: now
-      });
-
-      if (txn.fee_cents > 0) {
-        const feeAcc = getGLAccount('GL-FEE-INCOME');
-        postDoubleEntry({
+      const isCrossCurrency = fromAcc.currency !== toAcc.currency;
+      if (isCrossCurrency) {
+        const fxFromGL = await ensureFxClearingAccount(tx, fromAcc.currency);
+        const fxToGL = await ensureFxClearingAccount(tx, toAcc.currency);
+        await postDoubleEntry(tx, {
           transactionId: txn.id,
           debitAccountId: fromAcc.id,
-          creditAccountId: feeAcc.id,
-          amountCents: txn.fee_cents,
+          creditAccountId: fxFromGL.id,
+          amountCents: Number(txn.amount_cents),
+          createdAt: now
+        });
+        await postDoubleEntry(tx, {
+          transactionId: txn.id,
+          debitAccountId: fxToGL.id,
+          creditAccountId: toAcc.id,
+          amountCents: Number(txn.target_amount_cents),
+          createdAt: now
+        });
+      } else {
+        await postDoubleEntry(tx, {
+          transactionId: txn.id,
+          debitAccountId: fromAcc.id,
+          creditAccountId: toAcc.id,
+          amountCents: Number(txn.amount_cents),
           createdAt: now
         });
       }
 
-      db.prepare(`
-        UPDATE transactions
-        SET status = 'completed', reviewed_by_user_id = ?, review_note = ?, settled_at = ?
-        WHERE id = ?
-      `).run(actorUser.id, note || 'Approved and settled by Bank Officer', now, txn.id);
+      if (Number(txn.fee_cents) > 0) {
+        const feeAcc = await ensureFeeIncomeAccount(tx, fromAcc.currency);
+        await postDoubleEntry(tx, {
+          transactionId: txn.id,
+          debitAccountId: fromAcc.id,
+          creditAccountId: feeAcc.id,
+          amountCents: Number(txn.fee_cents),
+          createdAt: now
+        });
+      }
 
-      writeAuditLog({
+      await tx.update('transactions', { id: txn.id }, {
+        status: 'completed',
+        reviewed_by_user_id: actorUser.id,
+        review_note: note || 'Approved and settled by Bank Officer',
+        settled_at: now
+      });
+
+      await writeAuditLog(tx, {
         actorUserId: actorUser.id,
         actorEmail: actorUser.email,
         actorRole: actorUser.role,
         action: 'TRANSFER_APPROVED',
         targetType: 'transaction',
         targetId: txn.reference_id,
-        details: `Approved & settled $${(txn.amount_cents / 100).toFixed(2)} from ${fromAcc.account_number} to ${toAcc.account_number}`
+        details: `Approved & settled ${formatMoney(txn.amount_cents, txn.currency)} to ${toAcc.account_number}`
       });
     }
 
-    db.exec('COMMIT');
-    return db.prepare('SELECT * FROM transactions WHERE id = ?').get(txn.id);
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+    return await tx.findOne('transactions', { id: txn.id });
+  });
 }
 
 /**
- * Admin / Treasury Monthly Savings Interest Payout Batch
+ * Admin Monthly Savings Interest Payout Batch (INR Savings accounts)
  */
-export function runMonthlyInterestBatch({ actorUser }) {
-  const settings = getSettingsMap();
-  const apyRate = settings.savingsApyBps / 10000;
-  const monthlyRate = apyRate / 12;
+export async function runMonthlyInterestBatch({ actorUser }) {
+  return await withTransaction(async (tx) => {
+    const settings = await getSettingsMap(tx);
+    const apyRate = settings.savingsApyBps / 10000;
+    const monthlyRate = apyRate / 12;
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const interestExpAcc = getGLAccount('GL-INT-EXPENSE');
-    const savingsAccounts = db.prepare(`
-      SELECT * FROM accounts
-      WHERE account_type = 'savings' AND status = 'active' AND is_internal_gl = 0 AND balance_cents > 0
-    `).all();
+    const interestExpAcc = await getGLAccount(tx, 'GL-INT-EXPENSE');
+    const allSavings = await tx.findMany('accounts', { account_type: 'savings', status: 'active', is_internal_gl: 0 });
+    const inrSavings = allSavings.filter((a) => a.currency === 'INR' && Number(a.balance_cents) > 0);
 
     const now = new Date().toISOString();
     let paidCount = 0;
     let totalInterestCents = 0;
 
-    for (const acc of savingsAccounts) {
-      const interestCents = Math.floor(acc.balance_cents * monthlyRate);
+    for (const acc of inrSavings) {
+      const interestCents = Math.floor(Number(acc.balance_cents) * monthlyRate);
       if (interestCents <= 0) continue;
 
       const ref = generateReferenceId('INT');
-      const txnRes = db.prepare(`
-        INSERT INTO transactions (reference_id, type, rail, from_account_id, to_account_id, amount_cents, fee_cents, status, description, initiated_by_user_id, created_at, settled_at)
-        VALUES (?, 'interest_payout', 'BATCH', ?, ?, ?, 0, 'completed', ?, ?, ?, ?)
-      `).run(
-        ref,
-        interestExpAcc.id,
-        acc.id,
-        interestCents,
-        `Monthly Savings Interest Credit (${(settings.savingsApyBps / 100).toFixed(2)}% APY)`,
-        actorUser.id,
-        now,
-        now
-      );
+      const txn = await tx.insert('transactions', {
+        reference_id: ref,
+        type: 'interest_payout',
+        rail: 'BATCH',
+        from_account_id: interestExpAcc.id,
+        to_account_id: acc.id,
+        currency: 'INR',
+        amount_cents: interestCents,
+        target_currency: 'INR',
+        target_amount_cents: interestCents,
+        fx_rate: 1.0,
+        fee_cents: 0,
+        status: 'completed',
+        description: `Monthly Savings Interest Credit (${(settings.savingsApyBps / 100).toFixed(2)}% p.a.)`,
+        initiated_by_user_id: actorUser.id,
+        created_at: now,
+        settled_at: now
+      });
 
-      postDoubleEntry({
-        transactionId: Number(txnRes.lastInsertRowid),
+      await postDoubleEntry(tx, {
+        transactionId: txn.id,
         debitAccountId: interestExpAcc.id,
         creditAccountId: acc.id,
         amountCents: interestCents,
@@ -430,67 +571,84 @@ export function runMonthlyInterestBatch({ actorUser }) {
       totalInterestCents += interestCents;
     }
 
-    writeAuditLog({
+    await writeAuditLog(tx, {
       actorUserId: actorUser.id,
       actorEmail: actorUser.email,
       actorRole: actorUser.role,
       action: 'MONTHLY_INTEREST_BATCH',
       targetType: 'system',
-      targetId: 'savings',
-      details: `Credited $${(totalInterestCents / 100).toFixed(2)} across ${paidCount} active savings accounts`
+      targetId: 'INR_SAVINGS',
+      details: `Credited ${formatMoney(totalInterestCents, 'INR')} across ${paidCount} active INR savings accounts`
     });
 
-    db.exec('COMMIT');
     return { paidCount, totalInterestCents, apyPercent: settings.savingsApyBps / 100 };
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+  });
 }
 
 /**
- * Verifies Double-Entry Ledger & Balance Sheet Integrity
+ * Multi-Currency Double-Entry Ledger & INR Consolidated Balance Sheet Audit
  */
-export function verifyAccountingIntegrity() {
-  const sums = db.prepare(`
-    SELECT
-      COALESCE(SUM(CASE WHEN entry_type = 'debit' THEN amount_cents ELSE 0 END), 0) AS total_debits,
-      COALESCE(SUM(CASE WHEN entry_type = 'credit' THEN amount_cents ELSE 0 END), 0) AS total_credits,
-      COUNT(*) AS entry_count
-    FROM ledger_entries
-  `).get();
+export async function verifyAccountingIntegrity() {
+  const entries = await store.findMany('ledger_entries', {});
+  const accounts = await store.findMany('accounts', {});
+  const { map: fxMap } = await getFxRatesMap(store);
 
-  const buckets = db.prepare(`
-    SELECT
-      COALESCE(SUM(CASE WHEN account_type = 'gl_asset' THEN balance_cents ELSE 0 END), 0) AS assets_cents,
-      COALESCE(SUM(CASE WHEN account_type IN ('checking', 'savings', 'business') THEN balance_cents ELSE 0 END), 0) AS customer_deposits_cents,
-      COALESCE(SUM(CASE WHEN account_type = 'gl_liability' THEN balance_cents ELSE 0 END), 0) AS bank_capital_cents,
-      COALESCE(SUM(CASE WHEN account_type = 'gl_income' THEN balance_cents ELSE 0 END), 0) AS fee_income_cents,
-      COALESCE(SUM(CASE WHEN account_type = 'gl_expense' THEN balance_cents ELSE 0 END), 0) AS interest_expense_cents
-    FROM accounts
-  `).get();
+  const perCurrency = {};
+  let totalDebitsInrPaise = 0;
+  let totalCreditsInrPaise = 0;
 
-  const totalAssets = Number(buckets.assets_cents);
-  const totalLiabilitiesAndEquity =
-    Number(buckets.customer_deposits_cents) +
-    Number(buckets.bank_capital_cents) +
-    Number(buckets.fee_income_cents) -
-    Number(buckets.interest_expense_cents);
+  for (const e of entries) {
+    const cur = e.currency || 'INR';
+    if (!perCurrency[cur]) {
+      perCurrency[cur] = { currency: cur, debits: 0, credits: 0, discrepancy: 0, entries: 0 };
+    }
+    const amt = Number(e.amount_cents || 0);
+    const inrAmt = convertMinor(amt, cur, 'INR', fxMap);
+    perCurrency[cur].entries += 1;
+    if (e.entry_type === 'debit') {
+      perCurrency[cur].debits += amt;
+      totalDebitsInrPaise += inrAmt;
+    } else {
+      perCurrency[cur].credits += amt;
+      totalCreditsInrPaise += inrAmt;
+    }
+  }
 
-  const ledgerDiscrepancy = Number(sums.total_debits) - Number(sums.total_credits);
-  const balanceSheetDiscrepancy = totalAssets - totalLiabilitiesAndEquity;
+  let allCurrenciesBalanced = true;
+  for (const row of Object.values(perCurrency)) {
+    row.discrepancy = row.debits - row.credits;
+    if (row.discrepancy !== 0) allCurrenciesBalanced = false;
+  }
+
+  // Consolidated Balance Sheet in INR Paise
+  let assetsInrPaise = 0;
+  let customerDepositsInrPaise = 0;
+  let bankCapitalInrPaise = 0;
+  let feeIncomeInrPaise = 0;
+  let interestExpenseInrPaise = 0;
+
+  for (const a of accounts) {
+    const balInr = convertMinor(Number(a.balance_cents || 0), a.currency, 'INR', fxMap);
+    if (a.account_type === 'gl_asset') assetsInrPaise += balInr;
+    else if (['savings', 'checking', 'business'].includes(a.account_type)) customerDepositsInrPaise += balInr;
+    else if (a.account_type === 'gl_liability') bankCapitalInrPaise += balInr;
+    else if (a.account_type === 'gl_income') feeIncomeInrPaise += balInr;
+    else if (a.account_type === 'gl_expense') interestExpenseInrPaise += balInr;
+  }
 
   return {
-    balanced: ledgerDiscrepancy === 0 && balanceSheetDiscrepancy === 0,
-    entryCount: Number(sums.entry_count),
-    totalDebitsCents: Number(sums.total_debits),
-    totalCreditsCents: Number(sums.total_credits),
-    ledgerDiscrepancyCents: ledgerDiscrepancy,
-    balanceSheetDiscrepancyCents: balanceSheetDiscrepancy,
-    assetsCents: totalAssets,
-    customerDepositsCents: Number(buckets.customer_deposits_cents),
-    bankCapitalCents: Number(buckets.bank_capital_cents),
-    feeIncomeCents: Number(buckets.fee_income_cents),
-    interestExpenseCents: Number(buckets.interest_expense_cents)
+    balanced: allCurrenciesBalanced,
+    entryCount: entries.length,
+    perCurrency: Object.values(perCurrency),
+    totalDebitsCents: totalDebitsInrPaise,
+    totalCreditsCents: totalCreditsInrPaise,
+    ledgerDiscrepancyCents: Object.values(perCurrency).reduce((s, r) => s + Math.abs(r.discrepancy), 0),
+    assetsCents: assetsInrPaise,
+    customerDepositsCents: customerDepositsInrPaise,
+    bankCapitalCents: bankCapitalInrPaise,
+    feeIncomeCents: feeIncomeInrPaise,
+    interestExpenseCents: interestExpenseInrPaise,
+    fxRatesCount: Object.keys(fxMap).length,
+    inrTotalAssetsDisplay: toMajorUnits(assetsInrPaise, 'INR')
   };
 }
