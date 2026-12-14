@@ -212,11 +212,30 @@ CREATE TABLE IF NOT EXISTS cheques (
   account_id BIGINT NOT NULL REFERENCES accounts(id),
   cheque_number TEXT UNIQUE NOT NULL,
   payee_name TEXT,
+  payee_account_id BIGINT REFERENCES accounts(id),
+  payee_account_number TEXT,
+  payee_user_id BIGINT REFERENCES users(id),
   amount_cents BIGINT DEFAULT 0,
+  cheque_date TEXT,
+  remarks TEXT,
+  transaction_id BIGINT REFERENCES transactions(id),
   status TEXT NOT NULL DEFAULT 'issued',
   issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  cleared_at TIMESTAMPTZ
+  presented_at TIMESTAMPTZ,
+  cleared_at TIMESTAMPTZ,
+  reviewed_by_user_id BIGINT REFERENCES users(id),
+  rejection_reason TEXT
 );
+
+ALTER TABLE cheques ADD COLUMN IF NOT EXISTS payee_account_id BIGINT REFERENCES accounts(id);
+ALTER TABLE cheques ADD COLUMN IF NOT EXISTS payee_account_number TEXT;
+ALTER TABLE cheques ADD COLUMN IF NOT EXISTS payee_user_id BIGINT REFERENCES users(id);
+ALTER TABLE cheques ADD COLUMN IF NOT EXISTS cheque_date TEXT;
+ALTER TABLE cheques ADD COLUMN IF NOT EXISTS remarks TEXT;
+ALTER TABLE cheques ADD COLUMN IF NOT EXISTS transaction_id BIGINT REFERENCES transactions(id);
+ALTER TABLE cheques ADD COLUMN IF NOT EXISTS presented_at TIMESTAMPTZ;
+ALTER TABLE cheques ADD COLUMN IF NOT EXISTS reviewed_by_user_id BIGINT REFERENCES users(id);
+ALTER TABLE cheques ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
 
 CREATE TABLE IF NOT EXISTS atms (
   id BIGSERIAL PRIMARY KEY,

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import { store, withTransaction } from '../store.js';
 import { generateReferenceId, postDoubleEntry, writeAuditLog } from '../db.js';
-import { transferMoney } from '../bankingEngine.js';
+import { transferMoney, getFxRatesMap } from '../bankingEngine.js';
 import {
   bookFixedDeposit,
   closeFixedDeposit,
@@ -15,9 +15,11 @@ import {
   answerBankingAssistant,
   ensureSystemGLAccount,
   getOrCreateUserSecurity,
-  safeStore
+  safeStore,
+  notifyUser,
+  emitBankEvent
 } from '../services/ecosystemEngine.js';
-import { formatMoney } from '../../shared/currencies.js';
+import { formatMoney, convertMinor, getRateToInr } from '../../shared/currencies.js';
 
 export function createProductsRouter({ authenticate }) {
   const router = express.Router();
@@ -31,11 +33,16 @@ export function createProductsRouter({ authenticate }) {
         loans,
         billPayments,
         scheduledTransfers,
-        cheques,
+        rawCheques,
+        rawIncomingCheques,
         atms,
         merchants,
         analytics,
-        security
+        security,
+        accountsAll,
+        usersAll,
+        branchesAll,
+        chqTxnsAll
       ] = await Promise.all([
         safeStore(() => store.findMany('fixed_deposits', { user_id: uid }, { orderBy: 'id', ascending: false }), []),
         safeStore(() => store.findMany('recurring_deposits', { user_id: uid }, { orderBy: 'id', ascending: false }), []),
@@ -43,11 +50,49 @@ export function createProductsRouter({ authenticate }) {
         safeStore(() => store.findMany('bill_payments', { user_id: uid }, { orderBy: 'id', ascending: false, limit: 30 }), []),
         safeStore(() => store.findMany('scheduled_transfers', { user_id: uid }, { orderBy: 'id', ascending: false }), []),
         safeStore(() => store.findMany('cheques', { user_id: uid }, { orderBy: 'id', ascending: false }), []),
+        safeStore(() => store.findMany('cheques', { payee_user_id: uid }, { orderBy: 'id', ascending: false }), []),
         safeStore(() => store.findMany('atms', {}, { orderBy: 'id', ascending: true }), []),
         safeStore(() => store.findMany('merchants', { owner_user_id: uid }, { orderBy: 'id', ascending: false }), []),
         getCustomerAnalytics(uid),
-        getOrCreateUserSecurity(store, uid)
+        getOrCreateUserSecurity(store, uid),
+        safeStore(() => store.findMany('accounts', { is_internal_gl: 0 }), []),
+        safeStore(() => store.findMany('users', {}), []),
+        safeStore(() => store.findMany('branches', {}), []),
+        safeStore(() => store.findMany('transactions', { type: 'cheque_clearing' }), [])
       ]);
+
+      const accMap = new Map(accountsAll.map((a) => [a.id, a]));
+      const usrMap = new Map(usersAll.map((u) => [u.id, u]));
+      const brMap = new Map(branchesAll.map((b) => [b.id, b]));
+      const txnMap = new Map(chqTxnsAll.map((t) => [t.id, t]));
+
+      const enrichCheque = (c) => {
+        const fromAcc = accMap.get(c.account_id);
+        const toAcc = c.payee_account_id ? accMap.get(c.payee_account_id) : null;
+        const drawer = usrMap.get(c.user_id);
+        const fromBr = fromAcc ? brMap.get(fromAcc.branch_id) : null;
+        const toBr = toAcc ? brMap.get(toAcc.branch_id) : null;
+        const linkedTxn = c.transaction_id ? txnMap.get(c.transaction_id) : null;
+        return {
+          ...c,
+          account_number: fromAcc?.account_number || '',
+          account_name: fromAcc?.account_name || '',
+          currency: fromAcc?.currency || 'INR',
+          drawer_name: drawer?.full_name || 'Customer',
+          drawer_ifsc: fromBr?.ifsc_code || 'MRID0000001',
+          drawer_branch_name: fromBr?.name || '',
+          payee_ifsc: toBr?.ifsc_code || '',
+          payee_branch_name: toBr?.name || '',
+          target_currency: linkedTxn?.target_currency || toAcc?.currency || fromAcc?.currency || 'INR',
+          target_amount_cents: linkedTxn?.target_amount_cents ?? c.amount_cents,
+          transaction_reference_id: linkedTxn?.reference_id || null,
+          transaction_status: linkedTxn?.status || null,
+          review_note: linkedTxn?.review_note || c.rejection_reason || null
+        };
+      };
+
+      const cheques = rawCheques.map(enrichCheque);
+      const incomingCheques = rawIncomingCheques.map(enrichCheque);
 
       res.json({
         fixedDeposits,
@@ -56,6 +101,7 @@ export function createProductsRouter({ authenticate }) {
         billPayments,
         scheduledTransfers,
         cheques,
+        incomingCheques,
         atms,
         merchants,
         analytics,
@@ -341,76 +387,196 @@ export function createProductsRouter({ authenticate }) {
       const out = await withTransaction(async (tx) => {
         const chq = await tx.findOne('cheques', { id: Number(req.params.id), user_id: req.user.id });
         if (!chq) throw new Error('Cheque leaf not found');
-        if (chq.status !== 'issued') throw new Error(`Cheque is ${chq.status} and cannot be cleared`);
+        if (chq.status !== 'issued') throw new Error(`Cheque is ${chq.status} and cannot be raised`);
+
+        const cleanToNumber = String(req.body?.toAccountNumber || '').replace(/\s+/g, '');
+        if (!cleanToNumber) throw new Error('Receiver account number is required to raise a cheque');
 
         const amt = Math.round(Number(req.body?.amountCents));
-        const payee = String(req.body?.payeeName || '').trim() || 'Bearer';
         if (!Number.isInteger(amt) || amt <= 0) throw new Error('Positive cheque amount required');
 
-        const acc = await tx.findOne('accounts', { id: chq.account_id, is_internal_gl: 0 });
-        if (!acc || acc.status !== 'active') throw new Error('Linked account not active');
+        const fromAcc = await tx.findOne('accounts', { id: chq.account_id, is_internal_gl: 0 });
+        if (!fromAcc || fromAcc.status !== 'active') throw new Error('Drawer account is not active');
 
-        if (Number(acc.available_cents) < amt) {
-          await tx.update('cheques', { id: chq.id }, { status: 'dishonoured', payee_name: payee, amount_cents: amt });
-          throw new Error('Cheque dishonoured due to insufficient funds');
+        const toAcc = await tx.findOne('accounts', { account_number: cleanToNumber, is_internal_gl: 0 });
+        if (!toAcc) throw new Error('Receiver account number not found');
+        if (toAcc.id === fromAcc.id) throw new Error('Cannot issue a cheque payable to the exact same account');
+        if (toAcc.status !== 'active') throw new Error(`Receiver account is ${toAcc.status} and cannot receive cheque clearing`);
+
+        if (Number(fromAcc.available_cents) < amt) {
+          throw new Error(
+            `Insufficient available balance to raise cheque. Required: ${formatMoney(amt, fromAcc.currency)}, Available: ${formatMoney(fromAcc.available_cents, fromAcc.currency)}`
+          );
         }
 
-        const chqGl = await ensureSystemGLAccount(tx, {
-          accountNumber: `GL-CHQ-${acc.currency}`,
-          accountType: 'gl_asset',
-          accountName: `CTS Cheque Clearing (${acc.currency})`,
-          currency: acc.currency
+        const { map: fxMap } = await getFxRatesMap(tx);
+        const isCrossCurrency = fromAcc.currency !== toAcc.currency;
+        const targetAmountCents = isCrossCurrency
+          ? convertMinor(amt, fromAcc.currency, toAcc.currency, fxMap)
+          : amt;
+        if (targetAmountCents <= 0) throw new Error('Converted cheque amount is too small to clear');
+        const fxRate = isCrossCurrency
+          ? Number((getRateToInr(fromAcc.currency, fxMap) / getRateToInr(toAcc.currency, fxMap)).toFixed(6))
+          : 1.0;
+
+        const senderUser = await tx.findOne('users', { id: fromAcc.user_id });
+        const receiverUser = await tx.findOne('users', { id: toAcc.user_id });
+        const fromBranch = await tx.findOne('branches', { id: fromAcc.branch_id });
+        const toBranch = await tx.findOne('branches', { id: toAcc.branch_id });
+
+        const payeeDisplay = String(req.body?.payeeName || '').trim() || receiverUser?.full_name || toAcc.account_name;
+        const now = new Date().toISOString();
+        const chequeDate = String(req.body?.chequeDate || '').trim() || now.slice(0, 10);
+        const remarks = String(req.body?.remarks || '').trim();
+        const referenceId = generateReferenceId('CHQ');
+
+        // Deduct from sender's available balance (earmarked hold until Bank Officer CTS clearing)
+        await tx.update('accounts', { id: fromAcc.id }, {
+          available_cents: Number(fromAcc.available_cents) - amt
         });
 
-        const now = new Date().toISOString();
         const txn = await tx.insert('transactions', {
-          reference_id: generateReferenceId('CHQ'),
+          reference_id: referenceId,
           type: 'cheque_clearing',
           rail: 'CTS_CHEQUE',
-          from_account_id: acc.id,
-          to_account_id: chqGl.id,
-          currency: acc.currency,
+          from_account_id: fromAcc.id,
+          to_account_id: toAcc.id,
+          currency: fromAcc.currency,
           amount_cents: amt,
-          target_currency: acc.currency,
-          target_amount_cents: amt,
-          fx_rate: 1.0,
+          target_currency: toAcc.currency,
+          target_amount_cents: targetAmountCents,
+          fx_rate: fxRate,
           fee_cents: 0,
-          status: 'completed',
-          description: `Cheque ${chq.cheque_number} cleared to ${payee}`,
+          status: 'pending_review',
+          description: `Cheque ${chq.cheque_number} (Dated ${chequeDate}) to ${payeeDisplay} [${toAcc.account_number}]${remarks ? ' — ' + remarks : ''}`,
           initiated_by_user_id: req.user.id,
           created_at: now,
-          settled_at: now
-        });
-
-        await postDoubleEntry(tx, {
-          transactionId: txn.id,
-          debitAccountId: acc.id,
-          creditAccountId: chqGl.id,
-          amountCents: amt,
-          createdAt: now
+          settled_at: null
         });
 
         await tx.update('cheques', { id: chq.id }, {
-          payee_name: payee,
+          payee_name: payeeDisplay,
+          payee_account_id: toAcc.id,
+          payee_account_number: toAcc.account_number,
+          payee_user_id: toAcc.user_id,
           amount_cents: amt,
-          status: 'cleared',
-          cleared_at: now
+          cheque_date: chequeDate,
+          remarks,
+          transaction_id: txn.id,
+          status: 'pending_clearing',
+          presented_at: now
+        });
+
+        await writeAuditLog(tx, {
+          actorUserId: req.user.id,
+          actorEmail: req.user.email,
+          actorRole: req.user.role,
+          action: 'CHEQUE_RAISED',
+          targetType: 'cheque',
+          targetId: chq.cheque_number,
+          details: `${fromAcc.account_number} raised Cheque ${chq.cheque_number} for ${formatMoney(amt, fromAcc.currency)} to ${toAcc.account_number} (${payeeDisplay}) — held for Bank Officer CTS approval (${referenceId})`
+        });
+
+        await notifyUser(tx, {
+          userId: fromAcc.user_id,
+          title: 'Cheque Raised & Sent for Bank Approval',
+          message: `Cheque ${chq.cheque_number} (Dated ${chequeDate}) for ${formatMoney(amt, fromAcc.currency)} payable to ${payeeDisplay} (A/C ${toAcc.account_number}, IFSC ${toBranch?.ifsc_code || ''}) is raised and awaiting Bank Officer clearing. Funds are held under Ref: ${referenceId}`,
+          severity: 'info'
+        });
+
+        if (toAcc.user_id && toAcc.user_id !== fromAcc.user_id) {
+          await notifyUser(tx, {
+            userId: toAcc.user_id,
+            title: 'Incoming Cheque Raised for You',
+            message: `${senderUser?.full_name || 'Sender'} (A/C ${fromAcc.account_number}, IFSC ${fromBranch?.ifsc_code || ''}) raised Cheque ${chq.cheque_number} (Dated ${chequeDate}) for ${formatMoney(targetAmountCents, toAcc.currency)} to your account ${toAcc.account_number}.${remarks ? ` Note: ${remarks}.` : ''} Awaiting Bank Officer CTS approval. Ref: ${referenceId}`,
+            severity: 'info'
+          });
+        }
+
+        emitBankEvent([fromAcc.user_id, toAcc.user_id].filter(Boolean), 'balance_update', {
+          referenceId,
+          chequeNumber: chq.cheque_number
         });
 
         return { cheque: await tx.findOne('cheques', { id: chq.id }), transaction: txn };
       });
-      res.json(out);
+      res.status(201).json(out);
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
   });
 
   router.post('/cheques/:id/stop', authenticate, async (req, res) => {
-    const chq = await store.findOne('cheques', { id: Number(req.params.id), user_id: req.user.id });
-    if (!chq) return res.status(404).json({ error: 'Cheque not found' });
-    if (chq.status !== 'issued') return res.status(400).json({ error: `Cannot stop a ${chq.status} cheque` });
-    await store.update('cheques', { id: chq.id }, { status: 'stopped' });
-    res.json({ cheque: await store.findOne('cheques', { id: chq.id }) });
+    try {
+      const updated = await withTransaction(async (tx) => {
+        const chq = await tx.findOne('cheques', { id: Number(req.params.id), user_id: req.user.id });
+        if (!chq) throw new Error('Cheque not found');
+        if (!['issued', 'pending_clearing'].includes(chq.status)) {
+          throw new Error(`Cannot stop a ${chq.status.replace('_', ' ')} cheque`);
+        }
+
+        const now = new Date().toISOString();
+        let notifyUsers = [];
+
+        if (chq.status === 'pending_clearing' && chq.transaction_id) {
+          const txn = await tx.findOne('transactions', { id: chq.transaction_id });
+          if (txn && txn.status === 'pending_review') {
+            const fromAcc = await tx.findOne('accounts', { id: txn.from_account_id });
+            if (fromAcc) {
+              const totalHold = Number(txn.amount_cents) + Number(txn.fee_cents);
+              await tx.update('accounts', { id: fromAcc.id }, {
+                available_cents: Number(fromAcc.available_cents) + totalHold
+              });
+              notifyUsers.push(fromAcc.user_id);
+            }
+            await tx.update('transactions', { id: txn.id }, {
+              status: 'rejected',
+              review_note: 'Stop payment placed by drawer prior to CTS clearing',
+              settled_at: now
+            });
+            if (chq.payee_user_id && chq.payee_user_id !== req.user.id) {
+              notifyUsers.push(chq.payee_user_id);
+              await notifyUser(tx, {
+                userId: chq.payee_user_id,
+                title: 'Incoming Cheque Stopped by Drawer',
+                message: `Cheque ${chq.cheque_number} (${formatMoney(chq.amount_cents, txn.currency)}) was stopped by the drawer prior to bank clearing.`,
+                severity: 'warn'
+              });
+            }
+            await notifyUser(tx, {
+              userId: req.user.id,
+              title: 'Cheque Stop Payment Executed',
+              message: `Stop payment placed on Cheque ${chq.cheque_number}. Held funds (${formatMoney(txn.amount_cents, txn.currency)}) have been released.`,
+              severity: 'info'
+            });
+          }
+        }
+
+        await tx.update('cheques', { id: chq.id }, {
+          status: 'stopped',
+          rejection_reason: chq.status === 'pending_clearing' ? 'Stop payment placed by drawer prior to clearing' : 'Leaf stopped by customer'
+        });
+
+        await writeAuditLog(tx, {
+          actorUserId: req.user.id,
+          actorEmail: req.user.email,
+          actorRole: req.user.role,
+          action: 'CHEQUE_STOPPED',
+          targetType: 'cheque',
+          targetId: chq.cheque_number,
+          details: `Drawer placed stop payment on cheque ${chq.cheque_number}`
+        });
+
+        if (notifyUsers.length > 0) {
+          emitBankEvent(notifyUsers, 'balance_update', { chequeNumber: chq.cheque_number });
+        }
+
+        return await tx.findOne('cheques', { id: chq.id });
+      });
+      res.json({ cheque: updated });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
   });
 
   // ATM Simulator

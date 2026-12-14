@@ -1025,7 +1025,10 @@ export default function CustomerProfileModal({
                             ))}
                             {cheques.slice(0, 6).map((ch) => (
                               <div key={ch.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)', fontSize: 12.5 }}>
-                                <strong className="mono">{ch.cheque_number}</strong> — {ch.status} {ch.payee_name ? `(${ch.payee_name})` : ''}
+                                <strong className="mono">{ch.cheque_number}</strong> — {ch.status.replace('_', ' ')}
+                                {ch.payee_name ? ` → ${ch.payee_name}` : ''}
+                                {ch.payee_account_number ? ` (${ch.payee_account_number})` : ''}
+                                {Number(ch.amount_cents) > 0 ? ` • ${formatCurrency(ch.amount_cents, 'INR', numberSystem)}` : ''}
                               </div>
                             ))}
                           </>

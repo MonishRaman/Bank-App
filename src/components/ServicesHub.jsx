@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Receipt, CalendarClock, Banknote, FileSpreadsheet, Store, LifeBuoy } from 'lucide-react';
+import { Receipt, CalendarClock, Banknote, FileSpreadsheet, Store, LifeBuoy, CheckCircle2, ArrowDownLeft } from 'lucide-react';
 import { apiFetch, formatAccountNumber, formatCurrency, formatDateTime, toMinorUnits } from '../api';
 
-export default function ServicesHub({ accounts = [], cards = [], numberSystem = 'indian', onOpenReceipt, onDataChanged }) {
+export default function ServicesHub({ accounts = [], cards = [], beneficiaries = [], numberSystem = 'indian', onOpenReceipt, onDataChanged }) {
   const [data, setData] = useState(null);
   const [tickets, setTickets] = useState([]);
   const [activeTicket, setActiveTicket] = useState(null);
@@ -40,7 +40,15 @@ export default function ServicesHub({ accounts = [], cards = [], numberSystem = 
 
   // Cheque
   const [chqAccId, setChqAccId] = useState('');
-  const [chqPresent, setChqPresent] = useState({});
+  const [chqIssueForm, setChqIssueForm] = useState({
+    chequeId: '',
+    toAccountNumber: '',
+    payeeName: '',
+    amount: '',
+    chequeDate: new Date().toISOString().slice(0, 10),
+    remarks: 'A/C Payee Only'
+  });
+  const [chqLookup, setChqLookup] = useState(null);
 
   // Merchant
   const [mrcForm, setMrcForm] = useState({ accountId: '', businessName: '', category: 'Retail', qrVpa: '' });
@@ -61,6 +69,16 @@ export default function ServicesHub({ accounts = [], cards = [], numberSystem = 
         setChqAccId((p) => p || String(activeAcc.id));
         setMrcForm((p) => ({ ...p, accountId: p.accountId || String(activeAcc.id) }));
       }
+      const firstIssued = (prod.cheques || []).find((c) => c.status === 'issued');
+      setChqIssueForm((p) => ({
+        ...p,
+        chequeId:
+          firstIssued && (!p.chequeId || !(prod.cheques || []).some((c) => String(c.id) === String(p.chequeId) && c.status === 'issued'))
+            ? String(firstIssued.id)
+            : firstIssued
+            ? p.chequeId
+            : ''
+      }));
       const activeCard = cards.find((c) => c.status === 'active') || cards[0];
       if (activeCard) setAtmForm((p) => ({ ...p, cardId: p.cardId || String(activeCard.id) }));
       if (prod.atms?.length > 0) setAtmForm((p) => ({ ...p, atmId: p.atmId || String(prod.atms[0].id) }));
@@ -87,6 +105,25 @@ export default function ServicesHub({ accounts = [], cards = [], numberSystem = 
       setBanner({ type: 'error', text: err.message });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function lookupChequeReceiver(accNum) {
+    const clean = String(accNum ?? chqIssueForm.toAccountNumber).replace(/\s+/g, '');
+    setChqLookup(null);
+    if (!clean) return null;
+    try {
+      const res = await apiFetch(`/api/customer/lookup-account?accountNumber=${encodeURIComponent(clean)}`);
+      setChqLookup(res.account);
+      setChqIssueForm((p) => ({
+        ...p,
+        toAccountNumber: clean,
+        payeeName: res.account.owner_name || p.payeeName
+      }));
+      return res.account;
+    } catch (err) {
+      setChqLookup({ error: err.message });
+      return null;
     }
   }
 
@@ -375,89 +412,326 @@ export default function ServicesHub({ accounts = [], cards = [], numberSystem = 
         <div className="panel" style={{ marginBottom: 0 }}>
           <div className="panel-header">
             <h3 className="panel-title">
-              <FileSpreadsheet size={18} color="#1d4ed8" /> Cheque Book & CTS Clearing
+              <FileSpreadsheet size={18} color="#1d4ed8" /> CTS Cheque Book & Clearing Desk
             </h3>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <select className="select" style={{ width: 150, padding: '4px 8px', fontSize: 12 }} value={chqAccId} onChange={(e) => setChqAccId(e.target.value)}>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <select className="select" style={{ width: 155, padding: '4px 8px', fontSize: 12 }} value={chqAccId} onChange={(e) => setChqAccId(e.target.value)}>
                 {activeAccounts.map((a) => (
-                  <option key={a.id} value={a.id}>{a.account_name}</option>
+                  <option key={a.id} value={a.id}>{a.account_name} ({a.currency})</option>
                 ))}
               </select>
               <button
                 className="btn btn-primary btn-sm"
                 disabled={busy || !chqAccId}
-                onClick={() => runAction(() => apiFetch('/api/products/cheques/book', { method: 'POST', body: JSON.stringify({ accountId: Number(chqAccId) }) }), 'Issued 5-leaf cheque book!')}
+                onClick={() => runAction(() => apiFetch('/api/products/cheques/book', { method: 'POST', body: JSON.stringify({ accountId: Number(chqAccId) }) }), 'Issued new 5-leaf CTS cheque book!')}
               >
-                Request Book
+                Request Book (5 Leaves)
               </button>
             </div>
           </div>
           <div className="panel-body">
-            {data.cheques.length === 0 ? (
-              <p style={{ color: 'var(--text-muted)', fontSize: 13 }}>Request a cheque book to issue, clear, or stop-payment cheque leaves.</p>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 260, overflowY: 'auto' }}>
-                {data.cheques.slice(0, 8).map((chq) => (
-                  <div key={chq.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, fontSize: 12.5 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <strong className="mono">{chq.cheque_number}</strong>
-                      <span className={`badge ${chq.status === 'cleared' ? 'badge-green' : chq.status === 'issued' ? 'badge-blue' : 'badge-red'}`}>
-                        {chq.status}
-                      </span>
+            {(() => {
+              const issuedLeaves = (data.cheques || []).filter((c) => c.status === 'issued');
+              const selectedLeaf = issuedLeaves.find((c) => String(c.id) === String(chqIssueForm.chequeId)) || issuedLeaves[0];
+              const drawerAcc = accounts.find((a) => a.id === selectedLeaf?.account_id);
+              const incomingList = data.incomingCheques || [];
+
+              return (
+                <>
+                  {issuedLeaves.length === 0 ? (
+                    <div className="alert alert-info" style={{ fontSize: 12.5, marginBottom: 14 }}>
+                      No unused cheque leaves available. Click <strong>Request Book (5 Leaves)</strong> above to issue a CTS cheque book for your account.
                     </div>
-                    {chq.status === 'issued' ? (
-                      <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
-                        <input
-                          className="input"
-                          style={{ flex: 1, minWidth: 110, padding: '4px 8px', fontSize: 12 }}
-                          placeholder="Payee name"
-                          value={chqPresent[chq.id]?.payee || ''}
-                          onChange={(e) => setChqPresent({ ...chqPresent, [chq.id]: { ...(chqPresent[chq.id] || {}), payee: e.target.value } })}
-                        />
-                        <input
-                          className="input mono"
-                          type="number"
-                          style={{ width: 90, padding: '4px 8px', fontSize: 12 }}
-                          placeholder="Amount"
-                          value={chqPresent[chq.id]?.amount || ''}
-                          onChange={(e) => setChqPresent({ ...chqPresent, [chq.id]: { ...(chqPresent[chq.id] || {}), amount: e.target.value } })}
-                        />
-                        <button
-                          className="btn btn-outline btn-sm"
-                          disabled={busy}
-                          onClick={() =>
-                            runAction(
-                              () =>
-                                apiFetch(`/api/products/cheques/${chq.id}/present`, {
-                                  method: 'POST',
-                                  body: JSON.stringify({
-                                    payeeName: chqPresent[chq.id]?.payee || 'Bearer',
-                                    amountCents: toMinorUnits(Number(chqPresent[chq.id]?.amount || 0), 'INR')
-                                  })
-                                }),
-                              `Cheque ${chq.cheque_number} cleared!`
-                            )
-                          }
-                        >
-                          Clear
-                        </button>
-                        <button
-                          className="btn btn-danger btn-sm"
-                          disabled={busy}
-                          onClick={() => runAction(() => apiFetch(`/api/products/cheques/${chq.id}/stop`, { method: 'POST' }), `Stop payment placed on ${chq.cheque_number}.`)}
-                        >
-                          Stop
-                        </button>
+                  ) : (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!selectedLeaf) return;
+                        const cur = drawerAcc?.currency || 'INR';
+                        const cents = toMinorUnits(Number(chqIssueForm.amount), cur);
+                        if (!Number.isFinite(cents) || cents <= 0) {
+                          setBanner({ type: 'error', text: 'Enter a valid positive cheque amount.' });
+                          return;
+                        }
+                        await runAction(async () => {
+                          await apiFetch(`/api/products/cheques/${selectedLeaf.id}/present`, {
+                            method: 'POST',
+                            body: JSON.stringify({
+                              toAccountNumber: chqIssueForm.toAccountNumber,
+                              payeeName: chqIssueForm.payeeName,
+                              amountCents: cents,
+                              chequeDate: chqIssueForm.chequeDate,
+                              remarks: chqIssueForm.remarks
+                            })
+                          });
+                          setChqIssueForm((p) => ({
+                            ...p,
+                            chequeId: '',
+                            toAccountNumber: '',
+                            payeeName: '',
+                            amount: ''
+                          }));
+                          setChqLookup(null);
+                        }, `Cheque ${selectedLeaf.cheque_number} raised! Funds held, receiver notified, and queued for Bank Officer CTS approval.`);
+                      }}
+                      style={{ border: '1px solid #cbd5e1', background: '#f8fafc', borderRadius: 10, padding: 12, marginBottom: 14 }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
+                        <strong style={{ fontSize: 13 }}>Raise / Issue CTS Cheque Leaf</strong>
+                        {drawerAcc && (
+                          <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            Avail: <strong className="mono">{formatCurrency(drawerAcc.available_cents, drawerAcc.currency, numberSystem)}</strong>
+                          </span>
+                        )}
                       </div>
-                    ) : (
-                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
-                        {chq.payee_name ? `Payee: ${chq.payee_name} • ${formatCurrency(chq.amount_cents, 'INR', numberSystem)}` : 'Stopped'}
+
+                      <div className="form-grid">
+                        <div className="field">
+                          <label>Select Cheque Leaf *</label>
+                          <select
+                            className="select mono"
+                            value={selectedLeaf ? String(selectedLeaf.id) : ''}
+                            onChange={(e) => setChqIssueForm({ ...chqIssueForm, chequeId: e.target.value })}
+                          >
+                            {issuedLeaves.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.cheque_number} — {c.account_name} ({c.currency})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        {beneficiaries.length > 0 && (
+                          <div className="field">
+                            <label>Saved Payee (Quick Fill)</label>
+                            <select
+                              className="select"
+                              defaultValue=""
+                              onChange={(e) => {
+                                const accNum = e.target.value;
+                                if (!accNum) return;
+                                setChqIssueForm((p) => ({ ...p, toAccountNumber: accNum }));
+                                lookupChequeReceiver(accNum);
+                              }}
+                            >
+                              <option value="">-- Pick saved beneficiary --</option>
+                              {beneficiaries.map((b) => (
+                                <option key={b.id} value={b.beneficiary_account_number}>
+                                  {b.nickname} ({b.beneficiary_account_number})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                       </div>
-                    )}
+
+                      <div className="field">
+                        <label>Receiver Account Number *</label>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <input
+                            className="input mono"
+                            required
+                            placeholder="12-digit Meridian account #"
+                            value={chqIssueForm.toAccountNumber}
+                            onChange={(e) => {
+                              setChqIssueForm({ ...chqIssueForm, toAccountNumber: e.target.value });
+                              setChqLookup(null);
+                            }}
+                          />
+                          <button type="button" className="btn btn-outline btn-sm" onClick={() => lookupChequeReceiver()}>
+                            Verify
+                          </button>
+                        </div>
+                        {chqLookup && !chqLookup.error && (
+                          <div style={{ marginTop: 6, padding: '6px 10px', borderRadius: 6, background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <CheckCircle2 size={14} />
+                            <span>
+                              Verified: <strong>{chqLookup.owner_name}</strong> — {chqLookup.account_name} ({chqLookup.currency}, IFSC {chqLookup.ifsc_code})
+                            </span>
+                          </div>
+                        )}
+                        {chqLookup?.error && (
+                          <div style={{ marginTop: 6, fontSize: 12, color: '#b91c1c' }}>{chqLookup.error}</div>
+                        )}
+                      </div>
+
+                      <div className="form-grid">
+                        <div className="field">
+                          <label>Payee Name (On Cheque)</label>
+                          <input
+                            className="input"
+                            placeholder="Auto-filled on Verify"
+                            value={chqIssueForm.payeeName}
+                            onChange={(e) => setChqIssueForm({ ...chqIssueForm, payeeName: e.target.value })}
+                          />
+                        </div>
+                        <div className="field">
+                          <label>Amount ({drawerAcc?.currency || 'INR'}) *</label>
+                          <input
+                            className="input mono"
+                            type="number"
+                            min="1"
+                            step={drawerAcc?.currency === 'JPY' ? '1' : '0.01'}
+                            required
+                            placeholder="e.g. 25000"
+                            value={chqIssueForm.amount}
+                            onChange={(e) => setChqIssueForm({ ...chqIssueForm, amount: e.target.value })}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-grid">
+                        <div className="field">
+                          <label>Cheque Date</label>
+                          <input
+                            className="input"
+                            type="date"
+                            value={chqIssueForm.chequeDate}
+                            onChange={(e) => setChqIssueForm({ ...chqIssueForm, chequeDate: e.target.value })}
+                          />
+                        </div>
+                        <div className="field">
+                          <label>Crossing / Remarks</label>
+                          <input
+                            className="input"
+                            value={chqIssueForm.remarks}
+                            onChange={(e) => setChqIssueForm({ ...chqIssueForm, remarks: e.target.value })}
+                            placeholder="A/C Payee Only • Invoice #"
+                          />
+                        </div>
+                      </div>
+
+                      <div style={{ fontSize: 11.5, color: '#475569', marginBottom: 8 }}>
+                        Raising deducts the amount from your Available Balance immediately, notifies the receiver with cheque details, and settles into the receiver's account upon Bank Officer CTS approval (same as NEFT).
+                      </div>
+                      <button className="btn btn-primary btn-sm" style={{ width: '100%' }} disabled={busy}>
+                        {busy ? 'Submitting to CTS...' : `Raise Cheque ${selectedLeaf?.cheque_number || ''} for Bank Clearing`}
+                      </button>
+                    </form>
+                  )}
+
+                  <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}>
+                    Outgoing / Issued Cheque Leaves ({(data.cheques || []).length})
                   </div>
-                ))}
-              </div>
-            )}
+                  {(data.cheques || []).length === 0 ? (
+                    <p style={{ color: 'var(--text-muted)', fontSize: 12.5, marginTop: 0 }}>No cheques issued yet.</p>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 220, overflowY: 'auto', marginBottom: 14 }}>
+                      {data.cheques.slice(0, 12).map((chq) => {
+                        const badgeClass =
+                          chq.status === 'cleared'
+                            ? 'badge-green'
+                            : chq.status === 'pending_clearing'
+                            ? 'badge-amber'
+                            : chq.status === 'issued'
+                            ? 'badge-blue'
+                            : 'badge-red';
+                        return (
+                          <div key={chq.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, fontSize: 12 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                              <div>
+                                <strong className="mono">{chq.cheque_number}</strong>
+                                {chq.cheque_date && <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>• {chq.cheque_date}</span>}
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <span className={`badge ${badgeClass}`}>{chq.status.replace('_', ' ')}</span>
+                                {(chq.status === 'issued' || chq.status === 'pending_clearing') && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-danger btn-sm"
+                                    style={{ padding: '2px 8px', fontSize: 11 }}
+                                    disabled={busy}
+                                    onClick={() => runAction(() => apiFetch(`/api/products/cheques/${chq.id}/stop`, { method: 'POST' }), `Stop payment placed on ${chq.cheque_number}.`)}
+                                  >
+                                    Stop
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div style={{ color: 'var(--text-secondary)', marginTop: 4 }}>
+                              {chq.status === 'issued' ? (
+                                <span>Unused leaf on {chq.account_name} ({formatAccountNumber(chq.account_number)})</span>
+                              ) : chq.payee_name ? (
+                                <>
+                                  To: <strong>{chq.payee_name}</strong>
+                                  {chq.payee_account_number && <span className="mono"> ({formatAccountNumber(chq.payee_account_number)})</span>}
+                                  {' • '}
+                                  <strong className="mono">{formatCurrency(chq.amount_cents, chq.currency || 'INR', numberSystem)}</strong>
+                                  {chq.remarks && <div style={{ color: 'var(--text-muted)', fontSize: 11 }}>Memo: {chq.remarks}</div>}
+                                  {chq.transaction_id && onOpenReceipt && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost btn-sm"
+                                      style={{ padding: '2px 0', fontSize: 11, color: '#1d4ed8' }}
+                                      onClick={() => onOpenReceipt(chq.transaction_id)}
+                                    >
+                                      View Receipt ({chq.transaction_reference_id})
+                                    </button>
+                                  )}
+                                  {chq.rejection_reason && <div style={{ color: '#b91c1c', fontSize: 11 }}>Note: {chq.rejection_reason}</div>}
+                                </>
+                              ) : (
+                                <span>{chq.rejection_reason || 'Stopped'}</span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {incomingList.length > 0 && (
+                    <>
+                      <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <ArrowDownLeft size={14} color="#059669" /> Incoming Cheques Raised to You ({incomingList.length})
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 200, overflowY: 'auto' }}>
+                        {incomingList.map((chq) => {
+                          const badgeClass =
+                            chq.status === 'cleared'
+                              ? 'badge-green'
+                              : chq.status === 'pending_clearing'
+                              ? 'badge-amber'
+                              : 'badge-red';
+                          return (
+                            <div key={`in-${chq.id}`} style={{ border: '1px solid #d1fae5', background: '#f0fdf4', borderRadius: 8, padding: 10, fontSize: 12 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                <div>
+                                  <strong className="mono">{chq.cheque_number}</strong>
+                                  <span style={{ marginLeft: 6, color: 'var(--text-muted)' }}>Dated {chq.cheque_date || formatDateTime(chq.presented_at || chq.issued_at)}</span>
+                                </div>
+                                <span className={`badge ${badgeClass}`}>
+                                  {chq.status === 'pending_clearing' ? 'Pending Bank Approval' : chq.status === 'cleared' ? 'Cleared & Credited' : chq.status.replace('_', ' ')}
+                                </span>
+                              </div>
+                              <div style={{ marginTop: 4 }}>
+                                From: <strong>{chq.drawer_name}</strong> (<span className="mono">{formatAccountNumber(chq.account_number)}</span> • IFSC {chq.drawer_ifsc})
+                              </div>
+                              <div style={{ marginTop: 2 }}>
+                                To Your A/C: <span className="mono">{formatAccountNumber(chq.payee_account_number)}</span> • Amount:{' '}
+                                <strong className="mono" style={{ color: '#047857' }}>
+                                  {formatCurrency(chq.target_amount_cents || chq.amount_cents, chq.target_currency || chq.currency || 'INR', numberSystem)}
+                                </strong>
+                              </div>
+                              {chq.remarks && <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>Memo: {chq.remarks}</div>}
+                              {chq.transaction_id && onOpenReceipt && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  style={{ padding: '2px 0', fontSize: 11, color: '#1d4ed8' }}
+                                  onClick={() => onOpenReceipt(chq.transaction_id)}
+                                >
+                                  View CTS Slip ({chq.transaction_reference_id})
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </div>
       </div>

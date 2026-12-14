@@ -453,10 +453,19 @@ function initSqliteSchema(db) {
       account_id INTEGER NOT NULL REFERENCES accounts(id),
       cheque_number TEXT UNIQUE NOT NULL,
       payee_name TEXT,
+      payee_account_id INTEGER REFERENCES accounts(id),
+      payee_account_number TEXT,
+      payee_user_id INTEGER REFERENCES users(id),
       amount_cents INTEGER DEFAULT 0,
+      cheque_date TEXT,
+      remarks TEXT,
+      transaction_id INTEGER REFERENCES transactions(id),
       status TEXT NOT NULL DEFAULT 'issued',
       issued_at TEXT NOT NULL,
-      cleared_at TEXT
+      presented_at TEXT,
+      cleared_at TEXT,
+      reviewed_by_user_id INTEGER REFERENCES users(id),
+      rejection_reason TEXT
     );
 
     CREATE TABLE IF NOT EXISTS atms (
@@ -571,6 +580,24 @@ function upgradeSqliteCheckConstraints(db) {
       COMMIT;
       PRAGMA foreign_keys = ON;
     `);
+  }
+
+  const chequeCols = db.prepare("PRAGMA table_info('cheques')").all().map((c) => c.name);
+  const chequeMigrations = [
+    ['payee_account_id', 'INTEGER REFERENCES accounts(id)'],
+    ['payee_account_number', 'TEXT'],
+    ['payee_user_id', 'INTEGER REFERENCES users(id)'],
+    ['cheque_date', 'TEXT'],
+    ['remarks', 'TEXT'],
+    ['transaction_id', 'INTEGER REFERENCES transactions(id)'],
+    ['presented_at', 'TEXT'],
+    ['reviewed_by_user_id', 'INTEGER REFERENCES users(id)'],
+    ['rejection_reason', 'TEXT']
+  ];
+  for (const [col, def] of chequeMigrations) {
+    if (!chequeCols.includes(col)) {
+      db.exec(`ALTER TABLE cheques ADD COLUMN ${col} ${def};`);
+    }
   }
 }
 

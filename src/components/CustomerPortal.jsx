@@ -1566,7 +1566,14 @@ export default function CustomerPortal({
       )}
 
       {activeTab === 'services' && (
-        <ServicesHub accounts={accounts} cards={cards} numberSystem={numberSystem} onOpenReceipt={onOpenReceipt} onDataChanged={loadDashboard} />
+        <ServicesHub
+          accounts={accounts}
+          cards={cards}
+          beneficiaries={beneficiaries}
+          numberSystem={numberSystem}
+          onOpenReceipt={onOpenReceipt}
+          onDataChanged={loadDashboard}
+        />
       )}
 
       {showNewAccount && (

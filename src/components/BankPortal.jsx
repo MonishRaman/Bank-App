@@ -597,14 +597,16 @@ export default function BankPortal({
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                {overview.pendingTransfers.map((t) => (
-                  <div key={t.id} style={{ border: '1px solid #fde68a', background: '#fffdf5', borderRadius: 12, padding: 16 }}>
+                {overview.pendingTransfers.map((t) => {
+                  const isCheque = t.rail === 'CTS_CHEQUE' || t.type === 'cheque_clearing';
+                  return (
+                  <div key={t.id} style={{ border: isCheque ? '1px solid #93c5fd' : '1px solid #fde68a', background: isCheque ? '#eff6ff' : '#fffdf5', borderRadius: 12, padding: 16 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 10 }}>
                       <div>
                         <span className="badge badge-amber" style={{ marginRight: 8 }}>
-                          <Clock size={12} /> Held for Officer Review
+                          <Clock size={12} /> {isCheque ? 'CTS Cheque Clearing Queue' : 'Held for Officer Review'}
                         </span>
-                        <span className="badge badge-slate" style={{ marginRight: 8 }}>{t.rail}</span>
+                        <span className={`badge ${isCheque ? 'badge-blue' : 'badge-slate'}`} style={{ marginRight: 8 }}>{t.rail}</span>
                         <span className="mono" style={{ fontWeight: 700 }}>{t.reference_id}</span>
                         <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 4 }}>
                           Submitted {formatDateTime(t.created_at)} • {t.description}
@@ -624,10 +626,10 @@ export default function BankPortal({
 
                     <div className="form-grid" style={{ marginBottom: 12, fontSize: 13 }}>
                       <div>
-                        <strong>Sender:</strong> {t.from_owner_name} (<span className="mono">{formatAccountNumber(t.from_account_number)}</span>)
+                        <strong>{isCheque ? 'Drawer (Sender):' : 'Sender:'}</strong> {t.from_owner_name} (<span className="mono">{formatAccountNumber(t.from_account_number)}</span>)
                       </div>
                       <div>
-                        <strong>Recipient:</strong> {t.to_owner_name} (<span className="mono">{formatAccountNumber(t.to_account_number)}</span>)
+                        <strong>{isCheque ? 'Payee (Receiver):' : 'Recipient:'}</strong> {t.to_owner_name} (<span className="mono">{formatAccountNumber(t.to_account_number)}</span>)
                       </div>
                     </div>
 
@@ -636,20 +638,20 @@ export default function BankPortal({
                         <input
                           className="input"
                           style={{ flex: 1, minWidth: 220 }}
-                          placeholder="Compliance review note (optional)..."
+                          placeholder={isCheque ? 'CTS verification note (optional)...' : 'Compliance review note (optional)...'}
                           value={reviewNotes[t.id] || ''}
                           onChange={(e) => setReviewNotes({ ...reviewNotes, [t.id]: e.target.value })}
                         />
                         <button className="btn btn-emerald btn-sm" onClick={() => handleReview(t.id, 'approve')}>
-                          <CheckCircle2 size={14} /> Approve & Settle
+                          <CheckCircle2 size={14} /> {isCheque ? 'Approve & Clear Cheque' : 'Approve & Settle'}
                         </button>
                         <button className="btn btn-danger btn-sm" onClick={() => handleReview(t.id, 'reject')}>
-                          <XCircle size={14} /> Reject & Release Hold
+                          <XCircle size={14} /> {isCheque ? 'Return / Reject Cheque' : 'Reject & Release Hold'}
                         </button>
                       </div>
                     )}
                   </div>
-                ))}
+                );})}
               </div>
             )}
           </div>

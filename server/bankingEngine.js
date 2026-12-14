@@ -472,6 +472,11 @@ export async function reviewPendingTransaction({ actorUser, transactionId, decis
 
     const fromAcc = await tx.findOne('accounts', { id: txn.from_account_id });
     const toAcc = await tx.findOne('accounts', { id: txn.to_account_id });
+    const fromOwner = fromAcc?.user_id ? await tx.findOne('users', { id: fromAcc.user_id }) : null;
+    const toOwner = toAcc?.user_id ? await tx.findOne('users', { id: toAcc.user_id }) : null;
+    const linkedCheque =
+      txn.type === 'cheque_clearing' ? await tx.findOne('cheques', { transaction_id: txn.id }) : null;
+
     const totalHold = Number(txn.amount_cents) + Number(txn.fee_cents);
     const now = new Date().toISOString();
 
@@ -481,22 +486,51 @@ export async function reviewPendingTransaction({ actorUser, transactionId, decis
     });
 
     if (decision === 'reject') {
+      const rejectNote = note || (linkedCheque ? 'Cheque rejected / returned during Bank Officer verification' : 'Rejected by Bank Compliance Officer');
       await tx.update('transactions', { id: txn.id }, {
         status: 'rejected',
         reviewed_by_user_id: actorUser.id,
-        review_note: note || 'Rejected by Bank Compliance Officer',
+        review_note: rejectNote,
         settled_at: now
       });
+
+      if (linkedCheque) {
+        await tx.update('cheques', { id: linkedCheque.id }, {
+          status: 'dishonoured',
+          reviewed_by_user_id: actorUser.id,
+          rejection_reason: rejectNote
+        });
+      }
 
       await writeAuditLog(tx, {
         actorUserId: actorUser.id,
         actorEmail: actorUser.email,
         actorRole: actorUser.role,
-        action: 'TRANSFER_REJECTED',
+        action: linkedCheque ? 'CHEQUE_REJECTED' : 'TRANSFER_REJECTED',
         targetType: 'transaction',
         targetId: txn.reference_id,
-        details: `Rejected ${formatMoney(txn.amount_cents, txn.currency)} from ${fromAcc.account_number}`
+        details: linkedCheque
+          ? `Rejected Cheque ${linkedCheque.cheque_number} (${formatMoney(txn.amount_cents, txn.currency)}) from ${fromAcc.account_number}: ${rejectNote}`
+          : `Rejected ${formatMoney(txn.amount_cents, txn.currency)} from ${fromAcc.account_number}`
       });
+
+      await notifyUser(tx, {
+        userId: fromAcc.user_id,
+        title: linkedCheque ? 'Cheque Returned / Rejected' : 'Transfer Rejected — Hold Released',
+        message: linkedCheque
+          ? `Cheque ${linkedCheque.cheque_number} for ${formatMoney(txn.amount_cents, txn.currency)} to ${toOwner?.full_name || linkedCheque.payee_name || 'Payee'} (A/C ${toAcc?.account_number || linkedCheque.payee_account_number || ''}) was returned by bank (${rejectNote}). Held funds have been released. Ref: ${txn.reference_id}`
+          : `Your transfer of ${formatMoney(txn.amount_cents, txn.currency)} (${txn.reference_id}) was rejected (${rejectNote}). Held funds were released.`,
+        severity: 'error'
+      });
+
+      if (linkedCheque && toAcc?.user_id && toAcc.user_id !== fromAcc.user_id) {
+        await notifyUser(tx, {
+          userId: toAcc.user_id,
+          title: 'Incoming Cheque Returned / Rejected',
+          message: `Cheque ${linkedCheque.cheque_number} from ${fromOwner?.full_name || 'Drawer'} (A/C ${fromAcc.account_number}) for ${formatMoney(txn.target_amount_cents || txn.amount_cents, txn.target_currency || txn.currency)} was returned by the bank (${rejectNote}). Ref: ${txn.reference_id}`,
+          severity: 'warn'
+        });
+      }
     } else {
       if (fromAcc.status !== 'active' || toAcc.status !== 'active') {
         throw new Error('Cannot settle transfer because one of the accounts is no longer active');
@@ -544,20 +578,57 @@ export async function reviewPendingTransaction({ actorUser, transactionId, decis
       await tx.update('transactions', { id: txn.id }, {
         status: 'completed',
         reviewed_by_user_id: actorUser.id,
-        review_note: note || 'Approved and settled by Bank Officer',
+        review_note: note || (linkedCheque ? 'Cheque verified & cleared by Bank Officer' : 'Approved and settled by Bank Officer'),
         settled_at: now
       });
+
+      if (linkedCheque) {
+        await tx.update('cheques', { id: linkedCheque.id }, {
+          status: 'cleared',
+          cleared_at: now,
+          reviewed_by_user_id: actorUser.id
+        });
+      }
 
       await writeAuditLog(tx, {
         actorUserId: actorUser.id,
         actorEmail: actorUser.email,
         actorRole: actorUser.role,
-        action: 'TRANSFER_APPROVED',
+        action: linkedCheque ? 'CHEQUE_CLEARED' : 'TRANSFER_APPROVED',
         targetType: 'transaction',
         targetId: txn.reference_id,
-        details: `Approved & settled ${formatMoney(txn.amount_cents, txn.currency)} to ${toAcc.account_number}`
+        details: linkedCheque
+          ? `Approved & cleared Cheque ${linkedCheque.cheque_number} (${formatMoney(txn.amount_cents, txn.currency)}) from ${fromAcc.account_number} to ${toAcc.account_number}`
+          : `Approved & settled ${formatMoney(txn.amount_cents, txn.currency)} to ${toAcc.account_number}`
       });
+
+      const creditedAmt = Number(txn.target_amount_cents || txn.amount_cents);
+      const creditedCur = txn.target_currency || txn.currency;
+
+      await notifyUser(tx, {
+        userId: fromAcc.user_id,
+        title: linkedCheque ? 'Cheque Cleared & Settled' : 'Transfer Approved & Settled',
+        message: linkedCheque
+          ? `Cheque ${linkedCheque.cheque_number} for ${formatMoney(txn.amount_cents, txn.currency)} payable to ${toOwner?.full_name || linkedCheque.payee_name || 'Payee'} (A/C ${toAcc.account_number}) has been approved by the bank and cleared. Ref: ${txn.reference_id}`
+          : `Your transfer of ${formatMoney(txn.amount_cents, txn.currency)} to ${toAcc.account_number} (${txn.reference_id}) has been approved and settled.`,
+        severity: 'success'
+      });
+
+      if (toAcc?.user_id && toAcc.user_id !== fromAcc.user_id) {
+        await notifyUser(tx, {
+          userId: toAcc.user_id,
+          title: linkedCheque ? 'Cheque Cleared — Funds Credited' : 'Incoming Transfer Credited',
+          message: linkedCheque
+            ? `Cheque ${linkedCheque.cheque_number} from ${fromOwner?.full_name || 'Drawer'} (A/C ${fromAcc.account_number}) for ${formatMoney(creditedAmt, creditedCur)} has been cleared by the bank and credited to your account ${toAcc.account_number}. Ref: ${txn.reference_id}`
+            : `Received ${formatMoney(creditedAmt, creditedCur)} from ${fromOwner?.full_name || fromAcc.account_number} (${txn.reference_id}).`,
+          severity: 'success'
+        });
+      }
     }
+
+    emitBankEvent([fromAcc.user_id, toAcc?.user_id].filter(Boolean), 'balance_update', {
+      referenceId: txn.reference_id
+    });
 
     return await tx.findOne('transactions', { id: txn.id });
   });
