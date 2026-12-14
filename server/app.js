@@ -31,7 +31,7 @@ import {
   verifyAccountingIntegrity
 } from './bankingEngine.js';
 import { CURRENCY_LIST, getCurrencyMeta, convertMinor } from '../shared/currencies.js';
-import { seedEcosystemDefaults, claimIdempotencyKey } from './services/ecosystemEngine.js';
+import { seedEcosystemDefaults, claimIdempotencyKey, safeStore, getOrCreateUserSecurity } from './services/ecosystemEngine.js';
 import { createUpiRouter } from './routes/upiRoutes.js';
 import { createProductsRouter } from './routes/productsRoutes.js';
 import { createOperationsRouter } from './routes/operationsRoutes.js';
@@ -1019,7 +1019,7 @@ app.post('/api/bank/accounts/:accountId/status', authenticate, requireRole('bank
   }
 });
 
-app.get('/api/bank/customers/:userId', authenticate, requireRole('bank_teller', 'bank_officer', 'branch_manager', 'compliance_officer', 'fraud_analyst', 'auditor', 'admin'), async (req, res) => {
+app.get('/api/bank/customers/:userId', authenticate, requireRole('bank_teller', 'bank_officer', 'branch_manager', 'treasury_officer', 'compliance_officer', 'fraud_analyst', 'auditor', 'admin'), async (req, res) => {
   try {
     const userId = Number(req.params.userId);
     const customer = await store.findOne('users', { id: userId, role: 'customer' });
@@ -1080,6 +1080,32 @@ app.get('/api/bank/customers/:userId', authenticate, requireRole('bank_teller', 
       )
       .slice(0, 40);
 
+    const [
+      loans,
+      fixedDeposits,
+      recurringDeposits,
+      billPayments,
+      cheques,
+      upiProfile,
+      merchants,
+      fraudAlerts,
+      complianceCases,
+      supportTickets,
+      security
+    ] = await Promise.all([
+      safeStore(() => store.findMany('loans', { user_id: userId }, { orderBy: 'id', ascending: false }), []),
+      safeStore(() => store.findMany('fixed_deposits', { user_id: userId }, { orderBy: 'id', ascending: false }), []),
+      safeStore(() => store.findMany('recurring_deposits', { user_id: userId }, { orderBy: 'id', ascending: false }), []),
+      safeStore(() => store.findMany('bill_payments', { user_id: userId }, { orderBy: 'id', ascending: false, limit: 25 }), []),
+      safeStore(() => store.findMany('cheques', { user_id: userId }, { orderBy: 'id', ascending: false }), []),
+      safeStore(() => store.findOne('upi_profiles', { user_id: userId }), null),
+      safeStore(() => store.findMany('merchants', { owner_user_id: userId }, { orderBy: 'id', ascending: false }), []),
+      safeStore(() => store.findMany('fraud_alerts', { user_id: userId }, { orderBy: 'id', ascending: false }), []),
+      safeStore(() => store.findMany('compliance_cases', { user_id: userId }, { orderBy: 'id', ascending: false }), []),
+      safeStore(() => store.findMany('support_tickets', { user_id: userId }, { orderBy: 'id', ascending: false }), []),
+      getOrCreateUserSecurity(store, userId)
+    ]);
+
     res.json({
       customer: {
         ...sanitizeUser(customer),
@@ -1092,7 +1118,25 @@ app.get('/api/bank/customers/:userId', authenticate, requireRole('bank_teller', 
       cards,
       beneficiaries,
       transactions,
-      auditLogs
+      auditLogs,
+      loans,
+      fixedDeposits,
+      recurringDeposits,
+      billPayments,
+      cheques,
+      upiProfile: upiProfile
+        ? { upi_id: upiProfile.upi_id, linked_account_id: upiProfile.linked_account_id, status: upiProfile.status, has_pin: Boolean(upiProfile.upi_pin_hash) }
+        : null,
+      merchants,
+      fraudAlerts,
+      complianceCases,
+      supportTickets,
+      security: {
+        credit_score: security?.credit_score || 765,
+        mfa_enabled: Boolean(security?.mfa_enabled),
+        has_txn_pin: Boolean(security?.txn_pin_hash),
+        failed_pin_attempts: security?.failed_pin_attempts || 0
+      }
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1654,6 +1698,116 @@ app.post('/api/admin/users/:id/status', authenticate, requireRole('admin'), asyn
     });
 
     res.json({ user: sanitizeUser(await store.findOne('users', { id: targetId })) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/admin/users/:id', authenticate, requireRole('admin', 'auditor'), async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+    const target = await store.findOne('users', { id: targetId });
+    if (!target) return res.status(404).json({ error: 'User not found' });
+
+    const branches = await store.findMany('branches', {}, { orderBy: 'code', ascending: true });
+    const branch = branches.find((b) => b.id === target.branch_id);
+    const allLogs = await store.findMany('audit_logs', {}, { orderBy: 'id', ascending: false, limit: 250 });
+    const activityLogs = allLogs
+      .filter((l) => l.actor_user_id === targetId || l.target_id === target.email || l.target_id === String(targetId))
+      .slice(0, 50);
+
+    const allTxns = await store.findMany('transactions', {}, { orderBy: 'created_at', ascending: false, limit: 300 });
+    const reviewedTxnsCount = allTxns.filter((t) => t.reviewed_by_user_id === targetId).length;
+    const initiatedTxnsCount = allTxns.filter((t) => t.initiated_by_user_id === targetId).length;
+
+    res.json({
+      user: {
+        ...sanitizeUser(target),
+        branch_name: branch?.name || '',
+        branch_ifsc: branch?.ifsc_code || 'MRID0000001'
+      },
+      branches,
+      activityLogs,
+      stats: {
+        reviewedTxnsCount,
+        initiatedTxnsCount,
+        auditEventsCount: activityLogs.length
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/admin/users/:id', authenticate, requireRole('admin'), async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+    const target = await store.findOne('users', { id: targetId });
+    if (!target) return res.status(404).json({ error: 'User not found' });
+
+    const { fullName, phone, role, branchId, status } = req.body || {};
+    const patch = {};
+    if (fullName !== undefined && String(fullName).trim()) patch.full_name = String(fullName).trim();
+    if (phone !== undefined) patch.phone = String(phone).trim();
+    if (branchId !== undefined) patch.branch_id = Number(branchId);
+    if (role !== undefined && role !== target.role) {
+      const validRoles = ['customer', 'bank_teller', 'bank_officer', 'admin', 'branch_manager', 'compliance_officer', 'fraud_analyst', 'treasury_officer', 'auditor', 'support_agent'];
+      if (!validRoles.includes(role)) return res.status(400).json({ error: 'Invalid role' });
+      patch.role = role;
+    }
+    if (status !== undefined && ['active', 'suspended'].includes(status)) {
+      if (targetId === req.user.id && status === 'suspended') {
+        return res.status(400).json({ error: 'Cannot suspend your own active admin session' });
+      }
+      patch.status = status;
+    }
+
+    if (Object.keys(patch).length === 0) return res.status(400).json({ error: 'No fields to update' });
+
+    await store.update('users', { id: targetId }, patch);
+    if (patch.status === 'suspended') await store.delete('sessions', { user_id: targetId });
+
+    await writeAuditLog(store, {
+      actorUserId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      action: 'ADMIN_USER_UPDATED',
+      targetType: 'user',
+      targetId: target.email,
+      details: `Updated fields: ${Object.keys(patch).join(', ')}`
+    });
+
+    res.json({ user: sanitizeUser(await store.findOne('users', { id: targetId })) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/users/:id/reset-password', authenticate, requireRole('admin'), async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+    const { newPassword } = req.body || {};
+    if (!newPassword || String(newPassword).length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters' });
+    }
+    const target = await store.findOne('users', { id: targetId });
+    if (!target) return res.status(404).json({ error: 'User not found' });
+
+    await withTransaction(async (tx) => {
+      await tx.update('users', { id: targetId }, { password_hash: hashPassword(String(newPassword)) });
+      await tx.delete('sessions', { user_id: targetId });
+      await writeAuditLog(tx, {
+        actorUserId: req.user.id,
+        actorEmail: req.user.email,
+        actorRole: req.user.role,
+        action: 'ADMIN_PASSWORD_RESET',
+        targetType: 'user',
+        targetId: target.email,
+        details: 'Admin reset password and revoked active sessions'
+      });
+    });
+
+    res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

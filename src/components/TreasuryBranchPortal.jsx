@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Building2, RefreshCw, CheckCircle2, XCircle, Banknote, Globe2 } from 'lucide-react';
-import { apiFetch, convertMinor, formatCurrency } from '../api';
+import { Building2, RefreshCw, CheckCircle2, XCircle, Banknote, Globe2, Eye } from 'lucide-react';
+import { apiFetch, formatCurrency } from '../api';
+import CustomerProfileModal from './CustomerProfileModal';
 
-export default function TreasuryBranchPortal({ user, displayCurrency = 'INR', numberSystem = 'indian' }) {
+export default function TreasuryBranchPortal({ user, onOpenReceipt, displayCurrency = 'INR', numberSystem = 'indian' }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState({ type: '', text: '' });
   const [busy, setBusy] = useState(false);
+  const [inspectCustomerId, setInspectCustomerId] = useState(null);
 
   const isReadOnly = user.role === 'auditor';
 
@@ -193,47 +195,62 @@ export default function TreasuryBranchPortal({ user, displayCurrency = 'INR', nu
                 <th>Credit Score</th>
                 <th>Principal</th>
                 <th>Status</th>
-                {!isReadOnly && <th style={{ textAlign: 'right' }}>Decision</th>}
+                <th style={{ textAlign: 'right' }}>Customer & Decision</th>
               </tr>
             </thead>
             <tbody>
               {data.loans.length === 0 ? (
                 <tr>
-                  <td colSpan={isReadOnly ? 6 : 7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 20 }}>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 20 }}>
                     No loan applications yet.
                   </td>
                 </tr>
               ) : (
                 data.loans.map((l) => (
-                  <tr key={l.id}>
+                  <tr key={l.id} style={{ cursor: 'pointer' }} onClick={() => setInspectCustomerId(l.user_id)}>
                     <td className="mono" style={{ fontWeight: 600 }}>{l.loan_number}</td>
-                    <td>{l.customer_name}</td>
+                    <td style={{ color: 'var(--primary)', fontWeight: 600 }}>{l.customer_name}</td>
                     <td style={{ textTransform: 'capitalize' }}>{l.loan_type} ({l.tenure_months}M @ {(l.interest_rate_bps / 100).toFixed(2)}%)</td>
                     <td className="mono">{l.credit_score_snapshot}</td>
                     <td className="mono" style={{ fontWeight: 700 }}>{show(l.principal_cents)}</td>
                     <td><span className={`badge ${l.status === 'active' ? 'badge-green' : l.status === 'applied' ? 'badge-amber' : 'badge-slate'}`}>{l.status}</span></td>
-                    {!isReadOnly && (
-                      <td style={{ textAlign: 'right' }}>
-                        {l.status === 'applied' && (
-                          <div style={{ display: 'inline-flex', gap: 6 }}>
+                    <td style={{ textAlign: 'right' }}>
+                      <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                        <button
+                          className="btn btn-outline btn-sm"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setInspectCustomerId(l.user_id);
+                          }}
+                        >
+                          <Eye size={12} /> Full Profile & Score
+                        </button>
+                        {!isReadOnly && l.status === 'applied' && (
+                          <>
                             <button
                               className="btn btn-emerald btn-sm"
                               disabled={busy}
-                              onClick={() => runAction(() => apiFetch(`/api/treasury/loans/${l.id}/review`, { method: 'POST', body: JSON.stringify({ decision: 'approve' }) }), `Loan ${l.loan_number} approved & disbursed!`)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                runAction(() => apiFetch(`/api/treasury/loans/${l.id}/review`, { method: 'POST', body: JSON.stringify({ decision: 'approve' }) }), `Loan ${l.loan_number} approved & disbursed!`);
+                              }}
                             >
                               <CheckCircle2 size={13} /> Disburse
                             </button>
                             <button
                               className="btn btn-danger btn-sm"
                               disabled={busy}
-                              onClick={() => runAction(() => apiFetch(`/api/treasury/loans/${l.id}/review`, { method: 'POST', body: JSON.stringify({ decision: 'reject' }) }), `Loan ${l.loan_number} rejected.`)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                runAction(() => apiFetch(`/api/treasury/loans/${l.id}/review`, { method: 'POST', body: JSON.stringify({ decision: 'reject' }) }), `Loan ${l.loan_number} rejected.`);
+                              }}
                             >
                               <XCircle size={13} /> Reject
                             </button>
-                          </div>
+                          </>
                         )}
-                      </td>
-                    )}
+                      </div>
+                    </td>
                   </tr>
                 ))
               )}
@@ -241,6 +258,19 @@ export default function TreasuryBranchPortal({ user, displayCurrency = 'INR', nu
           </table>
         </div>
       </div>
+
+      {inspectCustomerId && (
+        <CustomerProfileModal
+          userId={inspectCustomerId}
+          initialTab="wealth"
+          branches={data.branchStats || []}
+          isOfficerOrAdmin={!isReadOnly && ['bank_officer', 'branch_manager', 'treasury_officer', 'admin'].includes(user.role)}
+          numberSystem={numberSystem}
+          onClose={() => setInspectCustomerId(null)}
+          onOpenReceipt={onOpenReceipt}
+          onDataChanged={() => loadTreasury()}
+        />
+      )}
     </div>
   );
 }

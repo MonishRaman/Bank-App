@@ -311,9 +311,41 @@ body {
     flex-direction: column;
   }
   .sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 272px;
+    max-width: 85vw;
+    height: 100vh;
+    z-index: 140;
+    overflow-y: auto;
+    transform: translateX(-105%);
+    transition: transform 0.22s ease;
+  }
+  .sidebar.open {
+    transform: translateX(0);
+  }
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.55);
+    z-index: 130;
+  }
+  .mobile-menu-btn,
+  .mobile-close-btn {
+    display: inline-flex;
+  }
+  .topbar {
+    padding: 12px 16px;
+    flex-wrap: wrap;
+  }
+  .topbar-actions {
     width: 100%;
-    height: auto;
-    position: static;
+  }
+  .content {
+    padding: 16px 14px 48px;
   }
 }
 
@@ -417,6 +449,7 @@ body {
 .main-area {
   flex: 1;
   min-width: 0;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -431,6 +464,26 @@ body {
   gap: 16px;
 }
 
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mobile-menu-btn,
+.mobile-close-btn,
+.sidebar-backdrop {
+  display: none;
+}
+
 .topbar h2 {
   margin: 0;
   font-size: 18px;
@@ -441,6 +494,7 @@ body {
 .topbar-sub {
   font-size: 12.5px;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 .content {
@@ -453,7 +507,7 @@ body {
 /* Grid & Cards */
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
   gap: 16px;
   margin-bottom: 22px;
 }
@@ -464,6 +518,8 @@ body {
   border-radius: var(--radius);
   padding: 18px 20px;
   box-shadow: var(--shadow-sm);
+  min-width: 0;
+  overflow: hidden;
 }
 
 .kpi-label {
@@ -477,10 +533,13 @@ body {
 }
 
 .kpi-value {
-  font-size: 24px;
+  font-size: clamp(18px, 1.7vw, 23px);
+  line-height: 1.2;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .kpi-meta {

@@ -12,11 +12,14 @@ import {
   Database,
   Copy,
   Check,
-  Globe2
+  Globe2,
+  Eye
 } from 'lucide-react';
 import { apiFetch, convertMinor, formatCurrency, formatDateTime } from '../api';
+import CustomerProfileModal from './CustomerProfileModal';
+import StaffProfileModal from './StaffProfileModal';
 
-export default function AdminPortal({ activeTab, displayCurrency = 'INR', numberSystem = 'indian' }) {
+export default function AdminPortal({ user = { role: 'admin' }, activeTab, onOpenReceipt, displayCurrency = 'INR', numberSystem = 'indian' }) {
   const [overview, setOverview] = useState(null);
   const [users, setUsers] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
@@ -46,6 +49,9 @@ export default function AdminPortal({ activeTab, displayCurrency = 'INR', number
   });
 
   const [auditFilter, setAuditFilter] = useState('');
+  const [inspectCustomerId, setInspectCustomerId] = useState(null);
+  const [inspectStaffId, setInspectStaffId] = useState(null);
+  const isReadOnly = user?.role === 'auditor';
 
   async function loadAdminData() {
     try {
@@ -407,9 +413,13 @@ export default function AdminPortal({ activeTab, displayCurrency = 'INR', number
                 </thead>
                 <tbody>
                   {users.map((u) => (
-                    <tr key={u.id}>
+                    <tr
+                      key={u.id}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => (u.role === 'customer' ? setInspectCustomerId(u.id) : setInspectStaffId(u.id))}
+                    >
                       <td>
-                        <div style={{ fontWeight: 600 }}>{u.full_name}</div>
+                        <div style={{ fontWeight: 600, color: 'var(--primary)' }}>{u.full_name}</div>
                         <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{u.email}</div>
                       </td>
                       <td>
@@ -427,9 +437,28 @@ export default function AdminPortal({ activeTab, displayCurrency = 'INR', number
                         </span>
                       </td>
                       <td style={{ textAlign: 'right' }}>
-                        <button className="btn btn-outline btn-sm" onClick={() => handleToggleUserStatus(u)}>
-                          {u.status === 'active' ? 'Suspend' : 'Activate'}
-                        </button>
+                        <div style={{ display: 'inline-flex', gap: 6 }}>
+                          <button
+                            className="btn btn-primary btn-sm"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              u.role === 'customer' ? setInspectCustomerId(u.id) : setInspectStaffId(u.id);
+                            }}
+                          >
+                            <Eye size={12} /> Details
+                          </button>
+                          {!isReadOnly && (
+                            <button
+                              className="btn btn-outline btn-sm"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleUserStatus(u);
+                              }}
+                            >
+                              {u.status === 'active' ? 'Suspend' : 'Activate'}
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -735,6 +764,27 @@ export default function AdminPortal({ activeTab, displayCurrency = 'INR', number
             </table>
           </div>
         </div>
+      )}
+
+      {inspectCustomerId && (
+        <CustomerProfileModal
+          userId={inspectCustomerId}
+          branches={overview.branches || []}
+          isOfficerOrAdmin={!isReadOnly}
+          numberSystem={numberSystem}
+          onClose={() => setInspectCustomerId(null)}
+          onOpenReceipt={onOpenReceipt}
+          onDataChanged={loadAdminData}
+        />
+      )}
+
+      {inspectStaffId && (
+        <StaffProfileModal
+          userId={inspectStaffId}
+          isReadOnly={isReadOnly}
+          onClose={() => setInspectStaffId(null)}
+          onDataChanged={loadAdminData}
+        />
       )}
     </div>
   );

@@ -20,7 +20,9 @@ import {
   Receipt,
   Bell,
   FileCheck2,
-  LifeBuoy
+  LifeBuoy,
+  Menu,
+  X
 } from 'lucide-react';
 import { apiFetch, CURRENCY_LIST, formatDateTime, getStoredToken, setStoredToken } from './api';
 import AuthView from './components/AuthView';
@@ -92,6 +94,7 @@ export default function App() {
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotifs, setShowNotifs] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   // Primary INR currency + multi-currency display format switcher
   const [displayCurrency, setDisplayCurrency] = useState('INR');
@@ -232,15 +235,29 @@ export default function App() {
 
   return (
     <div className="app-layout">
-      <aside className="sidebar">
-        <div className="brand-lockup" style={{ padding: '4px 8px' }}>
-          <div className="brand-mark">
-            <Landmark size={20} />
+      {mobileNavOpen && (
+        <div className="sidebar-backdrop" onClick={() => setMobileNavOpen(false)} />
+      )}
+      <aside className={`sidebar ${mobileNavOpen ? 'open' : ''}`}>
+        <div className="brand-lockup" style={{ padding: '4px 8px', justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
+            <div className="brand-mark">
+              <Landmark size={20} />
+            </div>
+            <div>
+              <div className="brand-name" style={{ fontSize: 16 }}>Meridian India</div>
+              <div className="brand-sub" style={{ fontSize: 10 }}>INR Core Banking</div>
+            </div>
           </div>
-          <div>
-            <div className="brand-name" style={{ fontSize: 16 }}>Meridian India</div>
-            <div className="brand-sub" style={{ fontSize: 10 }}>INR Core Banking</div>
-          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm mobile-close-btn"
+            style={{ color: '#cbd5e1' }}
+            onClick={() => setMobileNavOpen(false)}
+            aria-label="Close navigation"
+          >
+            <X size={18} />
+          </button>
         </div>
 
         <div className="portal-badge">
@@ -260,6 +277,7 @@ export default function App() {
                 onClick={() => {
                   setPortal(sp.id);
                   setActiveTab(PORTAL_NAV[sp.id][0].id);
+                  setMobileNavOpen(false);
                 }}
               >
                 {sp.label}
@@ -277,7 +295,10 @@ export default function App() {
               <button
                 key={item.id}
                 className={`nav-item ${activeTab === item.id ? 'active' : ''}`}
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => {
+                  setActiveTab(item.id);
+                  setMobileNavOpen(false);
+                }}
               >
                 <span className="nav-item-left">
                   <Icon size={17} />
@@ -313,13 +334,23 @@ export default function App() {
 
       <div className="main-area">
         <header className="topbar">
-          <div>
-            <h2>{activeNav.label}</h2>
-            <div className="topbar-sub">
-              {portalLabel} • <span className="mono">{user.email}</span>
+          <div className="topbar-left">
+            <button
+              type="button"
+              className="btn btn-outline btn-sm mobile-menu-btn"
+              onClick={() => setMobileNavOpen((v) => !v)}
+              aria-label="Toggle navigation"
+            >
+              <Menu size={18} />
+            </button>
+            <div style={{ minWidth: 0 }}>
+              <h2>{activeNav.label}</h2>
+              <div className="topbar-sub">
+                {portalLabel} • <span className="mono">{user.email}</span>
+              </div>
             </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div className="topbar-actions">
             <select
               className="select"
               style={{ width: 175, padding: '6px 10px', fontSize: 12.5 }}
@@ -423,14 +454,21 @@ export default function App() {
           {portal === 'risk' && <RiskCompliancePortal user={user} mode="risk" />}
           {portal === 'compliance' && <RiskCompliancePortal user={user} mode="compliance" />}
           {portal === 'treasury' && (
-            <TreasuryBranchPortal user={user} displayCurrency={displayCurrency} numberSystem={numberSystem} />
+            <TreasuryBranchPortal
+              user={user}
+              displayCurrency={displayCurrency}
+              numberSystem={numberSystem}
+              onOpenReceipt={(id) => setReceiptTxnId(id)}
+            />
           )}
           {portal === 'support' && <SupportDeskPortal user={user} />}
           {portal === 'admin' && (
             <AdminPortal
               activeTab={activeTab}
+              user={user}
               displayCurrency={displayCurrency}
               numberSystem={numberSystem}
+              onOpenReceipt={(id) => setReceiptTxnId(id)}
             />
           )}
         </main>

@@ -14,7 +14,11 @@ import {
   PlusCircle,
   RotateCcw,
   KeyRound,
-  Ban
+  Ban,
+  PiggyBank,
+  Award,
+  CheckCircle2,
+  XCircle
 } from 'lucide-react';
 import {
   apiFetch,
@@ -28,6 +32,7 @@ import {
 
 export default function CustomerProfileModal({
   userId,
+  initialTab = 'overview',
   branches = [],
   isOfficerOrAdmin,
   numberSystem = 'indian',
@@ -38,7 +43,7 @@ export default function CustomerProfileModal({
 }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState('overview');
+  const [tab, setTab] = useState(initialTab);
   const [msg, setMsg] = useState({ type: '', text: '' });
   const [busy, setBusy] = useState(false);
 
@@ -122,10 +127,10 @@ export default function CustomerProfileModal({
   }
 
   useEffect(() => {
-    setTab('overview');
+    setTab(initialTab || 'overview');
     setMsg({ type: '', text: '' });
     loadProfile();
-  }, [userId]);
+  }, [userId, initialTab]);
 
   if (!userId) return null;
 
@@ -209,6 +214,15 @@ export default function CustomerProfileModal({
   const beneficiaries = data?.beneficiaries || [];
   const transactions = data?.transactions || [];
   const auditLogs = data?.auditLogs || [];
+  const loans = data?.loans || [];
+  const fixedDeposits = data?.fixedDeposits || [];
+  const recurringDeposits = data?.recurringDeposits || [];
+  const billPayments = data?.billPayments || [];
+  const cheques = data?.cheques || [];
+  const fraudAlerts = data?.fraudAlerts || [];
+  const complianceCases = data?.complianceCases || [];
+  const supportTickets = data?.supportTickets || [];
+  const creditScore = data?.security?.credit_score ?? 765;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -234,6 +248,9 @@ export default function CustomerProfileModal({
                 <span className={`badge ${c.status === 'active' ? 'badge-green' : 'badge-red'}`}>
                   Login: {c.status}
                 </span>
+                <span className="badge badge-blue mono">
+                  Score: {creditScore}/900
+                </span>
               </>
             )}
             <button className="btn btn-ghost btn-sm" onClick={onClose}>
@@ -251,6 +268,9 @@ export default function CustomerProfileModal({
           </button>
           <button className={`subtab-btn ${tab === 'cards' ? 'active' : ''}`} disabled={!c} onClick={() => setTab('cards')}>
             <CreditCard size={14} /> Debit Cards ({cards.length})
+          </button>
+          <button className={`subtab-btn ${tab === 'wealth' ? 'active' : ''}`} disabled={!c} onClick={() => setTab('wealth')}>
+            <PiggyBank size={14} /> Loans & FDs ({loans.length + fixedDeposits.length})
           </button>
           <button className={`subtab-btn ${tab === 'transactions' ? 'active' : ''}`} disabled={!c} onClick={() => setTab('transactions')}>
             <FileText size={14} /> Transactions ({transactions.length})
@@ -442,6 +462,10 @@ export default function CustomerProfileModal({
                         <div><strong>Cards:</strong> {cards.length} ({cards.filter((x) => x.status === 'active').length} active)</div>
                         <div><strong>Payees:</strong> {beneficiaries.length} saved</div>
                         <div><strong>Transactions:</strong> {transactions.length} recent</div>
+                        <div><strong>Credit Score:</strong> <span className="mono">{creditScore} / 900</span></div>
+                        <div><strong>Loans / FDs / RDs:</strong> {loans.length} / {fixedDeposits.length} / {recurringDeposits.length}</div>
+                        <div><strong>UPI VPA:</strong> <span className="mono">{data?.upiProfile?.upi_id || 'Not linked'}</span></div>
+                        <div><strong>Cheques / Bills:</strong> {cheques.length} / {billPayments.length}</div>
                       </div>
                     </div>
                   </div>
@@ -837,6 +861,181 @@ export default function CustomerProfileModal({
                 </div>
               )}
 
+              {tab === 'wealth' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                  <div className="kpi-grid" style={{ marginBottom: 0 }}>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Credit Bureau Score</div>
+                      <div className="kpi-value mono" style={{ color: 'var(--emerald)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <Award size={18} /> {creditScore} / 900
+                      </div>
+                      <div className="kpi-meta">
+                        MFA: {data?.security?.mfa_enabled ? 'Enabled' : 'Disabled'} • Txn PIN: {data?.security?.has_txn_pin ? 'Set' : 'Unset'}
+                      </div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Loans ({loans.length})</div>
+                      <div className="kpi-value mono">
+                        {formatCurrency(loans.filter((l) => l.status === 'active').reduce((s, l) => s + Number(l.outstanding_cents || 0), 0), 'INR', numberSystem)}
+                      </div>
+                      <div className="kpi-meta">Outstanding active loan principal</div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Fixed Deposits ({fixedDeposits.length})</div>
+                      <div className="kpi-value mono">
+                        {formatCurrency(fixedDeposits.filter((f) => f.status === 'active').reduce((s, f) => s + Number(f.principal_cents || 0), 0), 'INR', numberSystem)}
+                      </div>
+                      <div className="kpi-meta">{recurringDeposits.length} Recurring Deposit(s)</div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">UPI & Merchant VPAs</div>
+                      <div className="kpi-value mono" style={{ fontSize: 15 }}>
+                        {data?.upiProfile?.upi_id || 'Not registered'}
+                      </div>
+                      <div className="kpi-meta">{(data?.merchants || []).length} merchant QR(s) • {billPayments.length} BBPS bills</div>
+                    </div>
+                  </div>
+
+                  <div className="panel" style={{ marginBottom: 0 }}>
+                    <div className="panel-header">
+                      <h4 className="panel-title">Complete Loan History ({loans.length})</h4>
+                    </div>
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Loan #</th>
+                            <th>Type & Purpose</th>
+                            <th>Principal</th>
+                            <th>Outstanding</th>
+                            <th>EMI / Progress</th>
+                            <th>Score</th>
+                            <th>Status</th>
+                            {isOfficerOrAdmin && <th style={{ textAlign: 'right' }}>Action</th>}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {loans.length === 0 ? (
+                            <tr>
+                              <td colSpan={isOfficerOrAdmin ? 8 : 7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 18 }}>
+                                No loan applications or loans on record.
+                              </td>
+                            </tr>
+                          ) : (
+                            loans.map((l) => (
+                              <tr key={l.id}>
+                                <td>
+                                  <div className="mono" style={{ fontWeight: 700 }}>{l.loan_number}</div>
+                                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{formatDateTime(l.created_at)}</div>
+                                </td>
+                                <td>
+                                  <div style={{ textTransform: 'capitalize', fontWeight: 600 }}>{l.loan_type} ({(l.interest_rate_bps / 100).toFixed(2)}%)</div>
+                                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{l.purpose}</div>
+                                </td>
+                                <td className="mono">{formatCurrency(l.principal_cents, 'INR', numberSystem)}</td>
+                                <td className="mono" style={{ fontWeight: 700 }}>{formatCurrency(l.outstanding_cents, 'INR', numberSystem)}</td>
+                                <td style={{ fontSize: 12 }}>
+                                  <div className="mono">{formatCurrency(l.emi_cents, 'INR', numberSystem)}/mo</div>
+                                  <div style={{ color: 'var(--text-muted)' }}>{l.emis_paid} / {l.tenure_months} EMIs</div>
+                                </td>
+                                <td className="mono">{l.credit_score_snapshot}</td>
+                                <td>
+                                  <span className={`badge ${l.status === 'active' || l.status === 'closed' ? 'badge-green' : l.status === 'applied' ? 'badge-amber' : 'badge-red'}`}>
+                                    {l.status}
+                                  </span>
+                                </td>
+                                {isOfficerOrAdmin && (
+                                  <td style={{ textAlign: 'right' }}>
+                                    {l.status === 'applied' && (
+                                      <div style={{ display: 'inline-flex', gap: 6 }}>
+                                        <button
+                                          className="btn btn-emerald btn-sm"
+                                          disabled={busy}
+                                          onClick={() =>
+                                            runAction(
+                                              () => apiFetch(`/api/treasury/loans/${l.id}/review`, { method: 'POST', body: JSON.stringify({ decision: 'approve' }) }),
+                                              `Loan ${l.loan_number} approved & disbursed!`
+                                            )
+                                          }
+                                        >
+                                          <CheckCircle2 size={12} /> Disburse
+                                        </button>
+                                        <button
+                                          className="btn btn-danger btn-sm"
+                                          disabled={busy}
+                                          onClick={() =>
+                                            runAction(
+                                              () => apiFetch(`/api/treasury/loans/${l.id}/review`, { method: 'POST', body: JSON.stringify({ decision: 'reject' }) }),
+                                              `Loan ${l.loan_number} rejected.`
+                                            )
+                                          }
+                                        >
+                                          <XCircle size={12} /> Reject
+                                        </button>
+                                      </div>
+                                    )}
+                                  </td>
+                                )}
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div className="even-col">
+                    <div className="panel" style={{ marginBottom: 0 }}>
+                      <div className="panel-header">
+                        <h4 className="panel-title">Fixed Deposits ({fixedDeposits.length})</h4>
+                      </div>
+                      <div className="panel-body">
+                        {fixedDeposits.length === 0 ? (
+                          <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>No Fixed Deposits.</span>
+                        ) : (
+                          fixedDeposits.map((f) => (
+                            <div key={f.id} style={{ padding: '8px 0', borderBottom: '1px solid var(--border)', fontSize: 12.5 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                                <strong className="mono">{f.td_number}</strong>
+                                <span className={`badge ${f.status === 'active' ? 'badge-green' : 'badge-slate'}`}>{f.status}</span>
+                              </div>
+                              <div>
+                                Principal: <span className="mono">{formatCurrency(f.principal_cents, f.currency, numberSystem)}</span> @ {(f.interest_rate_bps / 100).toFixed(2)}% • Maturity: <span className="mono">{formatCurrency(f.maturity_amount_cents, f.currency, numberSystem)}</span>
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="panel" style={{ marginBottom: 0 }}>
+                      <div className="panel-header">
+                        <h4 className="panel-title">Recurring Deposits ({recurringDeposits.length}) & Cheques ({cheques.length})</h4>
+                      </div>
+                      <div className="panel-body">
+                        {recurringDeposits.length === 0 && cheques.length === 0 ? (
+                          <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>No RDs or cheques recorded.</span>
+                        ) : (
+                          <>
+                            {recurringDeposits.map((r) => (
+                              <div key={r.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)', fontSize: 12.5 }}>
+                                <strong className="mono">{r.rd_number}</strong> — {r.installments_paid}/{r.tenure_months} paid • Total{' '}
+                                <span className="mono">{formatCurrency(r.total_deposited_cents, r.currency, numberSystem)}</span> ({r.status})
+                              </div>
+                            ))}
+                            {cheques.slice(0, 6).map((ch) => (
+                              <div key={ch.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)', fontSize: 12.5 }}>
+                                <strong className="mono">{ch.cheque_number}</strong> — {ch.status} {ch.payee_name ? `(${ch.payee_name})` : ''}
+                              </div>
+                            ))}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {tab === 'transactions' && (
                 <div className="table-wrap" style={{ border: '1px solid var(--border)', borderRadius: 10 }}>
                   <table>
@@ -940,6 +1139,53 @@ export default function CustomerProfileModal({
                       </div>
                     </div>
                   )}
+
+                  <div className="even-col">
+                    <div className="panel" style={{ marginBottom: 0 }}>
+                      <div className="panel-header">
+                        <h4 className="panel-title">Fraud Alerts ({fraudAlerts.length}) & Compliance ({complianceCases.length})</h4>
+                      </div>
+                      <div className="panel-body" style={{ fontSize: 12.5 }}>
+                        {fraudAlerts.length === 0 && complianceCases.length === 0 ? (
+                          <span style={{ color: 'var(--text-muted)' }}>No fraud alerts or compliance cases.</span>
+                        ) : (
+                          <>
+                            {fraudAlerts.map((fa) => (
+                              <div key={fa.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
+                                <span className={`badge ${fa.severity === 'critical' || fa.severity === 'high' ? 'badge-red' : 'badge-amber'}`}>
+                                  Risk {fa.risk_score}/100
+                                </span>{' '}
+                                <strong>{fa.alert_type}</strong> — {fa.reason} ({fa.status})
+                              </div>
+                            ))}
+                            {complianceCases.map((cc) => (
+                              <div key={cc.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
+                                <span className="badge badge-blue">{cc.risk_rating}</span> {cc.notes} ({cc.status})
+                              </div>
+                            ))}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="panel" style={{ marginBottom: 0 }}>
+                      <div className="panel-header">
+                        <h4 className="panel-title">Support Tickets & Disputes ({supportTickets.length})</h4>
+                      </div>
+                      <div className="panel-body" style={{ fontSize: 12.5 }}>
+                        {supportTickets.length === 0 ? (
+                          <span style={{ color: 'var(--text-muted)' }}>No support tickets or disputes filed.</span>
+                        ) : (
+                          supportTickets.map((st) => (
+                            <div key={st.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
+                              <strong className="mono">{st.ticket_number}</strong> — {st.subject}{' '}
+                              <span className="badge badge-slate">{st.status}</span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
 
                   <div className="panel" style={{ marginBottom: 0 }}>
                     <div className="panel-header">

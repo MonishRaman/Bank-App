@@ -47,7 +47,7 @@ export default function AiAssistantDrawer() {
         style={{
           position: 'fixed',
           right: 22,
-          bottom: 22,
+          bottom: 64,
           borderRadius: 999,
           padding: '12px 18px',
           boxShadow: '0 10px 25px rgba(29, 78, 216, 0.35)',
@@ -65,7 +65,7 @@ export default function AiAssistantDrawer() {
       style={{
         position: 'fixed',
         right: 22,
-        bottom: 22,
+        bottom: 64,
         width: 370,
         maxWidth: 'calc(100vw - 32px)',
         zIndex: 95,
