@@ -71,8 +71,20 @@ export default function CustomerPortal({
 
   // Cards & Beneficiaries
   const [revealedCards, setRevealedCards] = useState({});
+  const [cardLimits, setCardLimits] = useState({});
+  const [issueCardAccId, setIssueCardAccId] = useState('');
   const [benNickname, setBenNickname] = useState('');
   const [benAccNum, setBenAccNum] = useState('');
+
+  // Customer Profile, Branch & Password
+  const [profileForm, setProfileForm] = useState({
+    phone: user.phone || '',
+    address: user.address || '',
+    preferredCurrency: user.preferred_currency || 'INR',
+    branchId: String(user.branch_id || '1'),
+    applyBranchToAccounts: true
+  });
+  const [pwForm, setPwForm] = useState({ currentPassword: '', newPassword: '' });
 
   // History filters
   const [txSearch, setTxSearch] = useState('');
@@ -89,6 +101,25 @@ export default function CustomerPortal({
       if (dashRes.accounts.length > 0) {
         setDepAccountId((prev) => prev || String(dashRes.accounts[0].id));
         setTrFromId((prev) => prev || String(dashRes.accounts[0].id));
+        const activeAcc = dashRes.accounts.find((a) => a.status === 'active') || dashRes.accounts[0];
+        setIssueCardAccId((prev) => prev || String(activeAcc.id));
+      }
+      if (dashRes.cards) {
+        const lMap = {};
+        for (const c of dashRes.cards) {
+          const factor = c.currency === 'JPY' ? 1 : 100;
+          lMap[c.id] = String(Math.round(Number(c.daily_spend_limit_cents) / factor));
+        }
+        setCardLimits(lMap);
+      }
+      if (dashRes.profile) {
+        setProfileForm((prev) => ({
+          ...prev,
+          phone: dashRes.profile.phone || '',
+          address: dashRes.profile.address || '',
+          preferredCurrency: dashRes.profile.preferred_currency || 'INR',
+          branchId: String(dashRes.profile.branch_id || '1')
+        }));
       }
     } catch (err) {
       setBanner({ type: 'error', text: err.message });
@@ -949,6 +980,43 @@ export default function CustomerPortal({
               <h3 className="panel-title">
                 <CreditCard size={18} color="#1d4ed8" /> Virtual RuPay & Global Debit Cards
               </h3>
+              {accounts.some((a) => a.status === 'active') && (
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <select
+                    className="select"
+                    style={{ width: 175, padding: '5px 8px', fontSize: 12 }}
+                    value={issueCardAccId}
+                    onChange={(e) => setIssueCardAccId(e.target.value)}
+                  >
+                    {accounts
+                      .filter((a) => a.status === 'active')
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.account_name} ({a.currency})
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={submitting || !issueCardAccId}
+                    onClick={async () => {
+                      setBanner({ type: '', text: '' });
+                      try {
+                        const res = await apiFetch(`/api/customer/accounts/${issueCardAccId}/cards`, { method: 'POST' });
+                        setBanner({
+                          type: 'success',
+                          text: `Issued ${res.card.network} ending in •••• ${res.card.card_number.slice(-4)}.`
+                        });
+                        await loadDashboard();
+                      } catch (err) {
+                        setBanner({ type: 'error', text: err.message });
+                      }
+                    }}
+                  >
+                    <PlusCircle size={13} /> Issue Card
+                  </button>
+                </div>
+              )}
             </div>
             <div className="panel-body">
               {cards.length === 0 ? (
@@ -1001,12 +1069,48 @@ export default function CustomerPortal({
                               {isRevealed ? <EyeOff size={14} /> : <Eye size={14} />}
                               {isRevealed ? 'Hide' : 'Reveal'}
                             </button>
-                            <button className="btn btn-outline btn-sm" onClick={() => handleToggleCardFreeze(card.id)}>
-                              {card.status === 'active' ? <Snowflake size={14} /> : <Unlock size={14} />}
-                              {card.status === 'active' ? 'Freeze' : 'Unfreeze'}
-                            </button>
+                            {card.status !== 'cancelled' && (
+                              <button className="btn btn-outline btn-sm" onClick={() => handleToggleCardFreeze(card.id)}>
+                                {card.status === 'active' ? <Snowflake size={14} /> : <Unlock size={14} />}
+                                {card.status === 'active' ? 'Freeze' : 'Unfreeze'}
+                              </button>
+                            )}
                           </div>
                         </div>
+
+                        {card.status !== 'cancelled' && (
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 8 }}>
+                            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Daily Spend Limit ({card.currency}):</span>
+                            <input
+                              className="input mono"
+                              type="number"
+                              min="1"
+                              style={{ width: 130, padding: '4px 8px', fontSize: 12.5 }}
+                              value={cardLimits[card.id] || ''}
+                              onChange={(e) => setCardLimits({ ...cardLimits, [card.id]: e.target.value })}
+                            />
+                            <button
+                              className="btn btn-outline btn-sm"
+                              onClick={async () => {
+                                setBanner({ type: '', text: '' });
+                                try {
+                                  await apiFetch(`/api/customer/cards/${card.id}/limit`, {
+                                    method: 'POST',
+                                    body: JSON.stringify({
+                                      dailySpendLimitCents: toMinorUnits(Number(cardLimits[card.id]), card.currency)
+                                    })
+                                  });
+                                  setBanner({ type: 'success', text: 'Card daily spend limit updated.' });
+                                  await loadDashboard();
+                                } catch (err) {
+                                  setBanner({ type: 'error', text: err.message });
+                                }
+                              }}
+                            >
+                              Update Limit
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -1144,6 +1248,172 @@ export default function CustomerPortal({
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'profile' && (
+        <div className="even-col">
+          <div className="panel">
+            <div className="panel-header">
+              <h3 className="panel-title">
+                <Building size={18} color="#1d4ed8" /> Profile, KYC & Home Branch Transfer
+              </h3>
+            </div>
+            <div className="panel-body">
+              <div style={{ background: 'var(--surface-muted)', padding: 14, borderRadius: 10, marginBottom: 16, fontSize: 13 }}>
+                <div><strong>Legal Name:</strong> {dashboard.profile?.full_name || user.full_name}</div>
+                <div><strong>Email:</strong> <span className="mono">{dashboard.profile?.email || user.email}</span></div>
+                <div>
+                  <strong>PAN:</strong> <span className="mono">{dashboard.profile?.pan_number || '—'}</span> •{' '}
+                  <strong>Aadhaar:</strong> <span className="mono">{dashboard.profile?.national_id || '—'}</span>
+                </div>
+                <div>
+                  <strong>Current Home Branch:</strong> {dashboard.profile?.branch_name} (
+                  <span className="mono">{dashboard.profile?.branch_ifsc}</span>)
+                </div>
+              </div>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setBanner({ type: '', text: '' });
+                  setSubmitting(true);
+                  try {
+                    await apiFetch('/api/customer/profile', {
+                      method: 'PATCH',
+                      body: JSON.stringify({
+                        phone: profileForm.phone,
+                        address: profileForm.address,
+                        preferredCurrency: profileForm.preferredCurrency,
+                        branchId: Number(profileForm.branchId),
+                        applyBranchToAccounts: profileForm.applyBranchToAccounts
+                      })
+                    });
+                    setBanner({ type: 'success', text: 'Profile and home branch settings updated.' });
+                    await loadDashboard();
+                  } catch (err) {
+                    setBanner({ type: 'error', text: err.message });
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }}
+              >
+                <div className="form-grid">
+                  <div className="field">
+                    <label>Mobile Phone</label>
+                    <input
+                      className="input"
+                      value={profileForm.phone}
+                      onChange={(e) => setProfileForm({ ...profileForm, phone: e.target.value })}
+                      placeholder="+91-98200-12345"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Preferred Currency</label>
+                    <select
+                      className="select"
+                      value={profileForm.preferredCurrency}
+                      onChange={(e) => setProfileForm({ ...profileForm, preferredCurrency: e.target.value })}
+                    >
+                      {CURRENCY_LIST.map((cur) => (
+                        <option key={cur.code} value={cur.code}>{cur.code} ({cur.symbol})</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label>Registered Address</label>
+                  <input
+                    className="input"
+                    value={profileForm.address}
+                    onChange={(e) => setProfileForm({ ...profileForm, address: e.target.value })}
+                    placeholder="Residential or corporate address"
+                  />
+                </div>
+
+                <div className="field">
+                  <label>Home Branch (IFSC)</label>
+                  <select
+                    className="select"
+                    value={profileForm.branchId}
+                    onChange={(e) => setProfileForm({ ...profileForm, branchId: e.target.value })}
+                  >
+                    {branches.map((b) => (
+                      <option key={b.id} value={b.id}>{b.name} — {b.city} ({b.ifsc_code})</option>
+                    ))}
+                  </select>
+                </div>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, marginBottom: 14, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={profileForm.applyBranchToAccounts}
+                    onChange={(e) => setProfileForm({ ...profileForm, applyBranchToAccounts: e.target.checked })}
+                  />
+                  Update my open accounts & IFSC codes when changing branch
+                </label>
+
+                <button className="btn btn-primary" style={{ width: '100%' }} disabled={submitting}>
+                  Save Profile & Branch Changes
+                </button>
+              </form>
+            </div>
+          </div>
+
+          <div className="panel">
+            <div className="panel-header">
+              <h3 className="panel-title">
+                <ShieldCheck size={18} color="#059669" /> Portal Security & Password
+              </h3>
+            </div>
+            <div className="panel-body">
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setBanner({ type: '', text: '' });
+                  setSubmitting(true);
+                  try {
+                    await apiFetch('/api/customer/change-password', {
+                      method: 'POST',
+                      body: JSON.stringify(pwForm)
+                    });
+                    setPwForm({ currentPassword: '', newPassword: '' });
+                    setBanner({ type: 'success', text: 'Your portal password has been updated.' });
+                  } catch (err) {
+                    setBanner({ type: 'error', text: err.message });
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }}
+              >
+                <div className="field">
+                  <label>Current Password</label>
+                  <input
+                    className="input"
+                    type="password"
+                    required
+                    value={pwForm.currentPassword}
+                    onChange={(e) => setPwForm({ ...pwForm, currentPassword: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>New Password (min 6 chars)</label>
+                  <input
+                    className="input"
+                    type="password"
+                    required
+                    minLength={6}
+                    value={pwForm.newPassword}
+                    onChange={(e) => setPwForm({ ...pwForm, newPassword: e.target.value })}
+                  />
+                </div>
+                <button className="btn btn-emerald" style={{ width: '100%' }} disabled={submitting}>
+                  Update Portal Password
+                </button>
+              </form>
+            </div>
           </div>
         </div>
       )}

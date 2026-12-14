@@ -51,6 +51,13 @@ export async function apiFetch(path, options = {}) {
     headers
   });
 
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      `API returned non-JSON response (${res.status}). Ensure the backend server is updated and running.`
+    );
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status})`);

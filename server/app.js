@@ -15,6 +15,7 @@ import {
   hashPassword,
   verifyPassword,
   createCustomerAccountRecord,
+  issueCardRecord,
   writeAuditLog
 } from './db.js';
 import {
@@ -25,6 +26,7 @@ import {
   transferMoney,
   tellerCashOperation,
   reviewPendingTransaction,
+  reverseCompletedTransaction,
   runMonthlyInterestBatch,
   verifyAccountingIntegrity
 } from './bankingEngine.js';
@@ -416,7 +418,14 @@ app.get('/api/customer/dashboard', authenticate, async (req, res) => {
       transactions = await enrichTransactionsList(mine);
     }
 
+    const homeBranch = branchById.get(req.user.branch_id);
+
     res.json({
+      profile: {
+        ...req.user,
+        branch_name: homeBranch?.name || 'Mumbai Fort HQ Branch',
+        branch_ifsc: homeBranch?.ifsc_code || 'MRID0000001'
+      },
       accounts,
       cards,
       beneficiaries,
@@ -591,6 +600,138 @@ app.delete('/api/customer/beneficiaries/:id', authenticate, async (req, res) => 
   res.json({ ok: true });
 });
 
+app.patch('/api/customer/profile', authenticate, async (req, res) => {
+  try {
+    const { phone, address, preferredCurrency, branchId, applyBranchToAccounts = false } = req.body || {};
+    const patch = {};
+    if (phone !== undefined) patch.phone = String(phone).trim();
+    if (address !== undefined) patch.address = String(address).trim();
+    if (preferredCurrency !== undefined) patch.preferred_currency = getCurrencyMeta(preferredCurrency).code;
+
+    let newBranch = null;
+    if (branchId !== undefined) {
+      newBranch = await store.findOne('branches', { id: Number(branchId) });
+      if (!newBranch) return res.status(404).json({ error: 'Selected branch not found' });
+      patch.branch_id = newBranch.id;
+    }
+
+    if (Object.keys(patch).length === 0) {
+      return res.status(400).json({ error: 'No profile fields provided' });
+    }
+
+    await withTransaction(async (tx) => {
+      await tx.update('users', { id: req.user.id }, patch);
+      if (newBranch && applyBranchToAccounts) {
+        const myAccs = await tx.findMany('accounts', { user_id: req.user.id, is_internal_gl: 0 });
+        for (const a of myAccs) {
+          if (a.status !== 'closed') {
+            await tx.update('accounts', { id: a.id }, { branch_id: newBranch.id });
+          }
+        }
+      }
+      await writeAuditLog(tx, {
+        actorUserId: req.user.id,
+        actorEmail: req.user.email,
+        actorRole: req.user.role,
+        action: newBranch ? 'CUSTOMER_BRANCH_UPDATED' : 'CUSTOMER_SELF_PROFILE_UPDATED',
+        targetType: 'user',
+        targetId: req.user.email,
+        details: newBranch
+          ? `Changed home branch to ${newBranch.name} (${newBranch.ifsc_code})${applyBranchToAccounts ? ' including accounts' : ''}`
+          : 'Updated contact / preference details'
+      });
+    });
+
+    res.json({ user: sanitizeUser(await store.findOne('users', { id: req.user.id })) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/customer/change-password', authenticate, async (req, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+    if (!currentPassword || !newPassword || String(newPassword).length < 6) {
+      return res.status(400).json({ error: 'Current password and a new password (min 6 chars) are required' });
+    }
+    const dbUser = await store.findOne('users', { id: req.user.id });
+    if (!dbUser || !verifyPassword(currentPassword, dbUser.password_hash)) {
+      return res.status(401).json({ error: 'Current password is incorrect' });
+    }
+    await store.update('users', { id: req.user.id }, { password_hash: hashPassword(newPassword) });
+    await writeAuditLog(store, {
+      actorUserId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      action: 'PASSWORD_CHANGED',
+      targetType: 'user',
+      targetId: req.user.email,
+      details: 'User updated portal password'
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/customer/accounts/:accountId/cards', authenticate, async (req, res) => {
+  try {
+    const acc = await store.findOne('accounts', { id: Number(req.params.accountId), user_id: req.user.id, is_internal_gl: 0 });
+    if (!acc) return res.status(404).json({ error: 'Account not found' });
+    if (acc.status !== 'active') return res.status(400).json({ error: `Cannot issue card for a ${acc.status} account` });
+
+    const existingCards = await store.findMany('cards', { account_id: acc.id });
+    const activeCards = existingCards.filter((c) => c.status !== 'cancelled');
+    if (activeCards.length >= 2) {
+      return res.status(400).json({ error: 'Maximum 2 active/frozen cards allowed per account' });
+    }
+
+    const card = await withTransaction(async (tx) => {
+      const created = await issueCardRecord(tx, { account: acc, user: req.user });
+      await writeAuditLog(tx, {
+        actorUserId: req.user.id,
+        actorEmail: req.user.email,
+        actorRole: req.user.role,
+        action: 'CARD_ISSUED',
+        targetType: 'account',
+        targetId: acc.account_number,
+        details: `Issued ${created.network} ending in ${created.card_number.slice(-4)}`
+      });
+      return created;
+    });
+
+    res.status(201).json({ card });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/customer/cards/:cardId/limit', authenticate, async (req, res) => {
+  try {
+    const card = await store.findOne('cards', { id: Number(req.params.cardId), user_id: req.user.id });
+    if (!card) return res.status(404).json({ error: 'Card not found' });
+    if (card.status === 'cancelled') return res.status(400).json({ error: 'Cancelled card cannot be modified' });
+
+    const limitCents = Math.round(Number(req.body?.dailySpendLimitCents));
+    if (!Number.isFinite(limitCents) || limitCents <= 0) {
+      return res.status(400).json({ error: 'Valid positive card spend limit required' });
+    }
+    await store.update('cards', { id: card.id }, { daily_spend_limit_cents: limitCents });
+    await writeAuditLog(store, {
+      actorUserId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      action: 'CARD_LIMIT_UPDATED',
+      targetType: 'card',
+      targetId: `****${card.card_number.slice(-4)}`,
+      details: `Updated card daily spend limit to ${limitCents} minor units`
+    });
+    res.json({ card: await store.findOne('cards', { id: card.id }) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.get('/api/customer/transactions/:id/ledger', authenticate, async (req, res) => {
   try {
     const txnId = Number(req.params.id);
@@ -677,6 +818,7 @@ app.get('/api/bank/customers', authenticate, requireRole('bank_teller', 'bank_of
     const q = String(req.query.q || '').trim().toLowerCase();
     const customers = await store.findMany('users', { role: 'customer' }, { orderBy: 'created_at', ascending: false });
     const accounts = await store.findMany('accounts', { is_internal_gl: 0 }, { orderBy: 'created_at', ascending: true });
+    const cards = await store.findMany('cards', {}, { orderBy: 'created_at', ascending: true });
     const branches = await store.findMany('branches', {});
     const branchById = new Map(branches.map((b) => [b.id, b]));
 
@@ -692,11 +834,21 @@ app.get('/api/bank/customers', authenticate, requireRole('bank_teller', 'bank_of
       });
     }
 
-    let combined = customers.map((c) => ({
-      ...sanitizeUser(c),
-      branch_name: branchById.get(c.branch_id)?.name || '',
-      accounts: accountsByUser.get(c.id) || []
-    }));
+    const cardsByUser = new Map();
+    for (const card of cards) {
+      cardsByUser.set(card.user_id, (cardsByUser.get(card.user_id) || 0) + 1);
+    }
+
+    let combined = customers.map((c) => {
+      const b = branchById.get(c.branch_id);
+      return {
+        ...sanitizeUser(c),
+        branch_name: b?.name || '',
+        branch_ifsc: b?.ifsc_code || 'MRID0000001',
+        cards_count: cardsByUser.get(c.id) || 0,
+        accounts: accountsByUser.get(c.id) || []
+      };
+    });
 
     if (q) {
       const cleanNum = q.replace(/\s+/g, '');
@@ -835,6 +987,12 @@ app.post('/api/bank/accounts/:accountId/status', authenticate, requireRole('bank
     const acc = await store.findOne('accounts', { id: Number(req.params.accountId), is_internal_gl: 0 });
     if (!acc) return res.status(404).json({ error: 'Account not found' });
 
+    if (status === 'closed' && (Number(acc.balance_cents) !== 0 || Number(acc.available_cents) !== 0)) {
+      return res.status(400).json({
+        error: 'Account balance and available balance must be zero before closing. Withdraw or transfer funds first.'
+      });
+    }
+
     await store.update('accounts', { id: acc.id }, { status });
     await writeAuditLog(store, {
       actorUserId: req.user.id,
@@ -847,6 +1005,403 @@ app.post('/api/bank/accounts/:accountId/status', authenticate, requireRole('bank
     });
 
     res.json({ account: await store.findOne('accounts', { id: acc.id }) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/bank/customers/:userId', authenticate, requireRole('bank_teller', 'bank_officer', 'admin'), async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    const customer = await store.findOne('users', { id: userId, role: 'customer' });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const branches = await store.findMany('branches', {});
+    const branchById = new Map(branches.map((b) => [b.id, b]));
+    const homeBranch = branchById.get(customer.branch_id);
+
+    const rawAccounts = await store.findMany('accounts', { user_id: userId, is_internal_gl: 0 }, { orderBy: 'created_at', ascending: true });
+    const accounts = [];
+    for (const acc of rawAccounts) {
+      const b = branchById.get(acc.branch_id);
+      const upiUsed = await getTodayTransferTotalCents(store, acc.id, { rail: 'UPI' });
+      const dailyUsed = await getTodayTransferTotalCents(store, acc.id);
+      accounts.push({
+        ...acc,
+        branch_name: b?.name || '',
+        branch_code: b?.code || '01',
+        ifsc_code: b?.ifsc_code || 'MRID0000001',
+        swift_code: b?.swift_code || 'MRIDINBBMUM',
+        daily_used_cents: dailyUsed,
+        upi_used_cents: upiUsed
+      });
+    }
+
+    const rawCards = await store.findMany('cards', { user_id: userId }, { orderBy: 'created_at', ascending: true });
+    const accById = new Map(accounts.map((a) => [a.id, a]));
+    const cards = rawCards.map((c) => {
+      const a = accById.get(c.account_id);
+      return {
+        ...c,
+        account_number: a?.account_number || '',
+        account_name: a?.account_name || '',
+        currency: a?.currency || 'INR'
+      };
+    });
+
+    const beneficiaries = await store.findMany('beneficiaries', { user_id: userId }, { orderBy: 'created_at', ascending: false });
+
+    const myIds = new Set(accounts.map((a) => a.id));
+    let transactions = [];
+    if (myIds.size > 0) {
+      const allTxns = await store.findMany('transactions', {}, { orderBy: 'created_at', ascending: false, limit: 250 });
+      const mine = allTxns.filter((t) => myIds.has(t.from_account_id) || myIds.has(t.to_account_id)).slice(0, 60);
+      transactions = await enrichTransactionsList(mine);
+    }
+
+    const accNumbers = new Set(accounts.map((a) => a.account_number));
+    const allLogs = await store.findMany('audit_logs', {}, { orderBy: 'id', ascending: false, limit: 200 });
+    const auditLogs = allLogs
+      .filter(
+        (l) =>
+          l.actor_user_id === userId ||
+          l.target_id === customer.email ||
+          l.target_id === String(userId) ||
+          accNumbers.has(l.target_id)
+      )
+      .slice(0, 40);
+
+    res.json({
+      customer: {
+        ...sanitizeUser(customer),
+        branch_name: homeBranch?.name || '',
+        branch_ifsc: homeBranch?.ifsc_code || 'MRID0000001',
+        branch_code: homeBranch?.code || '01',
+        swift_code: homeBranch?.swift_code || 'MRIDINBBMUM'
+      },
+      accounts,
+      cards,
+      beneficiaries,
+      transactions,
+      auditLogs
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/bank/customers/:userId/profile', authenticate, requireRole('bank_teller', 'bank_officer', 'admin'), async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    const customer = await store.findOne('users', { id: userId, role: 'customer' });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const { fullName, phone, dob, nationalId, panNumber, address, preferredCurrency, status } = req.body || {};
+    const patch = {};
+    if (fullName !== undefined && String(fullName).trim()) patch.full_name = String(fullName).trim();
+    if (phone !== undefined) patch.phone = String(phone).trim();
+    if (dob !== undefined) patch.dob = String(dob).trim();
+    if (nationalId !== undefined) patch.national_id = String(nationalId).trim();
+    if (panNumber !== undefined) patch.pan_number = String(panNumber).trim().toUpperCase();
+    if (address !== undefined) patch.address = String(address).trim();
+    if (preferredCurrency !== undefined) patch.preferred_currency = getCurrencyMeta(preferredCurrency).code;
+
+    if (status !== undefined && status !== customer.status) {
+      if (!['bank_officer', 'admin'].includes(req.user.role)) {
+        return res.status(403).json({ error: 'Only a Bank Officer or Admin can suspend/activate customer login' });
+      }
+      if (!['active', 'suspended'].includes(status)) {
+        return res.status(400).json({ error: 'Invalid user status' });
+      }
+      patch.status = status;
+    }
+
+    if (Object.keys(patch).length === 0) {
+      return res.status(400).json({ error: 'No profile changes provided' });
+    }
+
+    await withTransaction(async (tx) => {
+      await tx.update('users', { id: userId }, patch);
+      if (patch.status === 'suspended') {
+        await tx.delete('sessions', { user_id: userId });
+      }
+      await writeAuditLog(tx, {
+        actorUserId: req.user.id,
+        actorEmail: req.user.email,
+        actorRole: req.user.role,
+        action: 'CUSTOMER_PROFILE_UPDATED',
+        targetType: 'user',
+        targetId: customer.email,
+        details: `Updated customer profile fields: ${Object.keys(patch).join(', ')}`
+      });
+    });
+
+    res.json({ customer: sanitizeUser(await store.findOne('users', { id: userId })) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/bank/customers/:userId/branch', authenticate, requireRole('bank_teller', 'bank_officer', 'admin'), async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    const { branchId, applyToAccounts = true } = req.body || {};
+    const customer = await store.findOne('users', { id: userId, role: 'customer' });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const branch = await store.findOne('branches', { id: Number(branchId) });
+    if (!branch) return res.status(404).json({ error: 'Target branch not found' });
+
+    await withTransaction(async (tx) => {
+      await tx.update('users', { id: userId }, { branch_id: branch.id });
+      if (applyToAccounts) {
+        const accs = await tx.findMany('accounts', { user_id: userId, is_internal_gl: 0 });
+        for (const a of accs) {
+          if (a.status !== 'closed') {
+            await tx.update('accounts', { id: a.id }, { branch_id: branch.id });
+          }
+        }
+      }
+      await writeAuditLog(tx, {
+        actorUserId: req.user.id,
+        actorEmail: req.user.email,
+        actorRole: req.user.role,
+        action: 'CUSTOMER_BRANCH_CHANGED',
+        targetType: 'user',
+        targetId: customer.email,
+        details: `Changed home branch to ${branch.name} (${branch.ifsc_code})${applyToAccounts ? ' and migrated open accounts' : ''}`
+      });
+    });
+
+    res.json({ ok: true, branch });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/bank/customers/:userId/accounts', authenticate, requireRole('bank_teller', 'bank_officer', 'admin'), async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    const customer = await store.findOne('users', { id: userId, role: 'customer' });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const { accountType = 'savings', accountName = '', branchId, currency = 'INR', initialCashDepositCents = 0 } = req.body || {};
+    if (!['savings', 'checking', 'business'].includes(accountType)) {
+      return res.status(400).json({ error: 'Account type must be savings, checking, or business' });
+    }
+    const validCurrency = getCurrencyMeta(currency).code;
+    const settings = await getSettingsMap(store);
+    const limit = customer.kyc_status === 'verified' ? settings.verifiedDailyLimitCents : settings.defaultDailyLimitCents;
+
+    const created = await withTransaction(async (tx) => {
+      const resAcc = await createCustomerAccountRecord(tx, {
+        userId,
+        branchId: Number(branchId) || customer.branch_id || 1,
+        accountType,
+        accountName: accountName.trim() || `${accountType.charAt(0).toUpperCase() + accountType.slice(1)} (${validCurrency})`,
+        currency: validCurrency,
+        dailyLimitCents: limit
+      });
+      await writeAuditLog(tx, {
+        actorUserId: req.user.id,
+        actorEmail: req.user.email,
+        actorRole: req.user.role,
+        action: 'BRANCH_ACCOUNT_OPENED',
+        targetType: 'account',
+        targetId: resAcc.account.account_number,
+        details: `Opened ${validCurrency} ${accountType} account for ${customer.email}`
+      });
+      return resAcc;
+    });
+
+    const cashInt = Math.round(Number(initialCashDepositCents) || 0);
+    if (cashInt > 0) {
+      await tellerCashOperation({
+        actorUser: req.user,
+        accountNumber: created.account.account_number,
+        operation: 'deposit',
+        amountCents: cashInt,
+        description: 'Opening Branch Cash Deposit'
+      });
+    }
+
+    res.status(201).json({
+      account: await store.findOne('accounts', { id: created.account.id }),
+      card: created.card
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/bank/customers/:userId/reset-password', authenticate, requireRole('bank_officer', 'admin'), async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    const { newPassword } = req.body || {};
+    if (!newPassword || String(newPassword).length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters' });
+    }
+    const customer = await store.findOne('users', { id: userId, role: 'customer' });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    await withTransaction(async (tx) => {
+      await tx.update('users', { id: userId }, { password_hash: hashPassword(String(newPassword)) });
+      await tx.delete('sessions', { user_id: userId });
+      await writeAuditLog(tx, {
+        actorUserId: req.user.id,
+        actorEmail: req.user.email,
+        actorRole: req.user.role,
+        action: 'CUSTOMER_PASSWORD_RESET',
+        targetType: 'user',
+        targetId: customer.email,
+        details: 'Reset portal password and revoked active sessions'
+      });
+    });
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/bank/accounts/:accountId/branch', authenticate, requireRole('bank_teller', 'bank_officer', 'admin'), async (req, res) => {
+  try {
+    const acc = await store.findOne('accounts', { id: Number(req.params.accountId), is_internal_gl: 0 });
+    if (!acc) return res.status(404).json({ error: 'Account not found' });
+    if (acc.status === 'closed') return res.status(400).json({ error: 'Cannot transfer branch of a closed account' });
+
+    const branch = await store.findOne('branches', { id: Number(req.body?.branchId) });
+    if (!branch) return res.status(404).json({ error: 'Target branch not found' });
+
+    await store.update('accounts', { id: acc.id }, { branch_id: branch.id });
+    await writeAuditLog(store, {
+      actorUserId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      action: 'ACCOUNT_BRANCH_CHANGED',
+      targetType: 'account',
+      targetId: acc.account_number,
+      details: `Transferred account branch to ${branch.name} (${branch.ifsc_code})`
+    });
+
+    res.json({ account: await store.findOne('accounts', { id: acc.id }), branch });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/bank/accounts/:accountId/limit', authenticate, requireRole('bank_officer', 'admin'), async (req, res) => {
+  try {
+    const acc = await store.findOne('accounts', { id: Number(req.params.accountId), is_internal_gl: 0 });
+    if (!acc) return res.status(404).json({ error: 'Account not found' });
+
+    const patch = {};
+    if (req.body?.dailyLimitCents !== undefined) {
+      const lim = Math.round(Number(req.body.dailyLimitCents));
+      if (!Number.isFinite(lim) || lim <= 0) return res.status(400).json({ error: 'Valid positive limit required' });
+      patch.daily_limit_cents = lim;
+    }
+    if (req.body?.accountName !== undefined && String(req.body.accountName).trim()) {
+      patch.account_name = String(req.body.accountName).trim();
+    }
+    if (Object.keys(patch).length === 0) return res.status(400).json({ error: 'No account updates provided' });
+
+    await store.update('accounts', { id: acc.id }, patch);
+    await writeAuditLog(store, {
+      actorUserId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      action: 'ACCOUNT_UPDATED',
+      targetType: 'account',
+      targetId: acc.account_number,
+      details: `Updated ${Object.keys(patch).join(', ')}`
+    });
+
+    res.json({ account: await store.findOne('accounts', { id: acc.id }) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/bank/accounts/:accountId/cards', authenticate, requireRole('bank_teller', 'bank_officer', 'admin'), async (req, res) => {
+  try {
+    const acc = await store.findOne('accounts', { id: Number(req.params.accountId), is_internal_gl: 0 });
+    if (!acc) return res.status(404).json({ error: 'Account not found' });
+    if (acc.status !== 'active') return res.status(400).json({ error: `Cannot issue card for a ${acc.status} account` });
+    const owner = await store.findOne('users', { id: acc.user_id });
+    if (!owner) return res.status(404).json({ error: 'Account owner not found' });
+
+    const card = await withTransaction(async (tx) => {
+      const created = await issueCardRecord(tx, { account: acc, user: owner });
+      await writeAuditLog(tx, {
+        actorUserId: req.user.id,
+        actorEmail: req.user.email,
+        actorRole: req.user.role,
+        action: 'BRANCH_CARD_ISSUED',
+        targetType: 'account',
+        targetId: acc.account_number,
+        details: `Issued ${created.network} ending in ${created.card_number.slice(-4)} for ${owner.email}`
+      });
+      return created;
+    });
+
+    res.status(201).json({ card });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/bank/cards/:cardId/status', authenticate, requireRole('bank_teller', 'bank_officer', 'admin'), async (req, res) => {
+  try {
+    const { status } = req.body || {};
+    if (!['active', 'frozen', 'cancelled'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid card status' });
+    }
+    if (status === 'cancelled' && !['bank_officer', 'admin'].includes(req.user.role)) {
+      return res.status(403).json({ error: 'Only a Bank Officer or Admin can permanently cancel a card' });
+    }
+    const card = await store.findOne('cards', { id: Number(req.params.cardId) });
+    if (!card) return res.status(404).json({ error: 'Card not found' });
+    if (card.status === 'cancelled') return res.status(400).json({ error: 'Cancelled cards cannot be reactivated' });
+
+    await store.update('cards', { id: card.id }, { status });
+    await writeAuditLog(store, {
+      actorUserId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      action: `CARD_STATUS_${status.toUpperCase()}`,
+      targetType: 'card',
+      targetId: `****${card.card_number.slice(-4)}`,
+      details: `Card status changed from ${card.status} to ${status}`
+    });
+
+    res.json({ card: await store.findOne('cards', { id: card.id }) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/bank/cards/:cardId/limit', authenticate, requireRole('bank_officer', 'admin'), async (req, res) => {
+  try {
+    const card = await store.findOne('cards', { id: Number(req.params.cardId) });
+    if (!card) return res.status(404).json({ error: 'Card not found' });
+    if (card.status === 'cancelled') return res.status(400).json({ error: 'Cancelled card cannot be modified' });
+
+    const limitCents = Math.round(Number(req.body?.dailySpendLimitCents));
+    if (!Number.isFinite(limitCents) || limitCents <= 0) {
+      return res.status(400).json({ error: 'Valid positive daily spend limit required' });
+    }
+    await store.update('cards', { id: card.id }, { daily_spend_limit_cents: limitCents });
+    await writeAuditLog(store, {
+      actorUserId: req.user.id,
+      actorEmail: req.user.email,
+      actorRole: req.user.role,
+      action: 'CARD_LIMIT_UPDATED',
+      targetType: 'card',
+      targetId: `****${card.card_number.slice(-4)}`,
+      details: `Updated card daily spend limit to ${limitCents} minor units`
+    });
+    res.json({ card: await store.findOne('cards', { id: card.id }) });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -892,6 +1447,19 @@ app.post('/api/bank/transactions/:id/review', authenticate, requireRole('bank_of
       transactionId: Number(req.params.id),
       decision,
       note
+    });
+    res.json({ transaction: txn });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/bank/transactions/:id/reverse', authenticate, requireRole('bank_officer', 'admin'), async (req, res) => {
+  try {
+    const txn = await reverseCompletedTransaction({
+      actorUser: req.user,
+      transactionId: Number(req.params.id),
+      reason: req.body?.reason || ''
     });
     res.json({ transaction: txn });
   } catch (err) {
@@ -1173,6 +1741,10 @@ app.get('/api/admin/audit-logs', authenticate, requireRole('admin'), async (req,
   const limit = Math.min(200, Number(req.query.limit) || 100);
   const logs = await store.findMany('audit_logs', {}, { orderBy: 'id', ascending: false, limit });
   res.json({ logs });
+});
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found' });
 });
 
 // Serve built frontend in local production (skip on Netlify where CDN serves dist/)

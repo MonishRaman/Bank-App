@@ -9,8 +9,11 @@ import {
   Snowflake,
   Unlock,
   ShieldAlert,
-  Clock
+  Clock,
+  Eye,
+  RotateCcw
 } from 'lucide-react';
+import CustomerProfileModal from './CustomerProfileModal';
 import {
   apiFetch,
   CURRENCY_LIST,
@@ -59,6 +62,7 @@ export default function BankPortal({
   });
 
   const [reviewNotes, setReviewNotes] = useState({});
+  const [selectedCustomerId, setSelectedCustomerId] = useState(null);
   const isOfficerOrAdmin = user.role === 'bank_officer' || user.role === 'admin';
 
   async function loadBankData(q = searchQ) {
@@ -207,6 +211,23 @@ export default function BankPortal({
         body: JSON.stringify({ kycStatus })
       });
       setBanner({ type: 'success', text: `Customer KYC tier updated to ${kycStatus}.` });
+      await loadBankData();
+    } catch (err) {
+      setBanner({ type: 'error', text: err.message });
+    }
+  }
+
+  async function handleReverseTransaction(e, txn) {
+    e.stopPropagation();
+    const reason = window.prompt(`Reverse transfer ${txn.reference_id}? Enter reason (optional):`, 'Bank Officer reversal');
+    if (reason === null) return;
+    setBanner({ type: '', text: '' });
+    try {
+      await apiFetch(`/api/bank/transactions/${txn.id}/reverse`, {
+        method: 'POST',
+        body: JSON.stringify({ reason })
+      });
+      setBanner({ type: 'warn', text: `Transaction ${txn.reference_id} reversed and double-entry offset posted.` });
       await loadBankData();
     } catch (err) {
       setBanner({ type: 'error', text: err.message });
@@ -658,15 +679,24 @@ export default function BankPortal({
               {customers.map((c) => (
                 <div key={c.id} style={{ border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
-                    <div>
-                      <div style={{ fontWeight: 700, fontSize: 15 }}>
-                        {c.full_name} <span style={{ fontWeight: 400, color: 'var(--text-muted)', fontSize: 13 }}>({c.email})</span>
+                    <div style={{ cursor: 'pointer' }} onClick={() => setSelectedCustomerId(c.id)}>
+                      <div style={{ fontWeight: 700, fontSize: 15, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span>{c.full_name}</span>
+                        <span style={{ fontWeight: 400, color: 'var(--text-muted)', fontSize: 13 }}>({c.email})</span>
+                        <span className={`badge ${c.status === 'active' ? 'badge-green' : 'badge-red'}`}>{c.status}</span>
+                        <span className="badge badge-slate">{c.cards_count ?? 0} card(s)</span>
                       </div>
                       <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                        Branch: {c.branch_name} • PAN: <span className="mono">{c.pan_number || '—'}</span> • Aadhaar: <span className="mono">{c.national_id || '—'}</span>
+                        Branch: {c.branch_name} ({c.branch_ifsc || 'MRID0000001'}) • PAN: <span className="mono">{c.pan_number || '—'}</span> • Aadhaar: <span className="mono">{c.national_id || '—'}</span>
                       </div>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        className="btn btn-primary btn-sm"
+                        onClick={() => setSelectedCustomerId(c.id)}
+                      >
+                        <Eye size={13} /> Open Profile (360°)
+                      </button>
                       <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>KYC Tier:</span>
                       <select
                         className="select"
@@ -760,6 +790,7 @@ export default function BankPortal({
                   <th>Rail</th>
                   <th>Status</th>
                   <th style={{ textAlign: 'right' }}>Amount</th>
+                  {isOfficerOrAdmin && <th style={{ textAlign: 'right' }}>Action</th>}
                 </tr>
               </thead>
               <tbody>
@@ -787,12 +818,39 @@ export default function BankPortal({
                     <td className="mono" style={{ textAlign: 'right', fontWeight: 700 }}>
                       {formatCurrency(t.amount_cents, t.currency || 'INR', numberSystem)}
                     </td>
+                    {isOfficerOrAdmin && (
+                      <td style={{ textAlign: 'right' }}>
+                        {t.status === 'completed' && ['internal_transfer', 'wire_transfer', 'fx_transfer'].includes(t.type) && (
+                          <button className="btn btn-outline btn-sm" onClick={(e) => handleReverseTransaction(e, t)}>
+                            <RotateCcw size={12} /> Reverse
+                          </button>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         </div>
+      )}
+
+      {selectedCustomerId && (
+        <CustomerProfileModal
+          userId={selectedCustomerId}
+          branches={branches}
+          isOfficerOrAdmin={isOfficerOrAdmin}
+          numberSystem={numberSystem}
+          onClose={() => setSelectedCustomerId(null)}
+          onOpenReceipt={onOpenReceipt}
+          onJumpToTeller={(accNum) => {
+            setSelectedCustomerId(null);
+            setTellerAccNum(accNum);
+            lookupTellerAccount(accNum);
+            setActiveTab('teller');
+          }}
+          onDataChanged={() => loadBankData()}
+        />
       )}
     </div>
   );

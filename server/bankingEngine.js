@@ -525,6 +525,95 @@ export async function reviewPendingTransaction({ actorUser, transactionId, decis
 }
 
 /**
+ * Bank Officer reverses a completed transfer by posting offsetting double-entry legs
+ */
+export async function reverseCompletedTransaction({ actorUser, transactionId, reason = '' }) {
+  return await withTransaction(async (tx) => {
+    const txn = await tx.findOne('transactions', { id: transactionId });
+    if (!txn) throw new Error('Transaction not found');
+    if (txn.status !== 'completed') {
+      throw new Error(`Only completed transfers can be reversed (current status: ${txn.status})`);
+    }
+    if (!['internal_transfer', 'wire_transfer', 'fx_transfer'].includes(txn.type)) {
+      throw new Error(`Reversal is only supported for transfers (not ${txn.type})`);
+    }
+
+    const fromAcc = await tx.findOne('accounts', { id: txn.from_account_id });
+    const toAcc = await tx.findOne('accounts', { id: txn.to_account_id });
+    if (!fromAcc || !toAcc) throw new Error('Source or recipient account not found');
+    if (fromAcc.status === 'closed' || toAcc.status === 'closed') {
+      throw new Error('Cannot reverse transfer involving a closed account');
+    }
+
+    const targetAmt = Number(txn.target_amount_cents || txn.amount_cents);
+    if (Number(toAcc.available_cents) < targetAmt) {
+      throw new Error(
+        `Recipient account has insufficient available balance (${formatMoney(toAcc.available_cents, toAcc.currency)}) to reverse ${formatMoney(targetAmt, toAcc.currency)}`
+      );
+    }
+
+    const now = new Date().toISOString();
+    const isCrossCurrency = fromAcc.currency !== toAcc.currency;
+    if (isCrossCurrency) {
+      const fxToGL = await ensureFxClearingAccount(tx, toAcc.currency);
+      const fxFromGL = await ensureFxClearingAccount(tx, fromAcc.currency);
+      await postDoubleEntry(tx, {
+        transactionId: txn.id,
+        debitAccountId: toAcc.id,
+        creditAccountId: fxToGL.id,
+        amountCents: targetAmt,
+        createdAt: now
+      });
+      await postDoubleEntry(tx, {
+        transactionId: txn.id,
+        debitAccountId: fxFromGL.id,
+        creditAccountId: fromAcc.id,
+        amountCents: Number(txn.amount_cents),
+        createdAt: now
+      });
+    } else {
+      await postDoubleEntry(tx, {
+        transactionId: txn.id,
+        debitAccountId: toAcc.id,
+        creditAccountId: fromAcc.id,
+        amountCents: Number(txn.amount_cents),
+        createdAt: now
+      });
+    }
+
+    if (Number(txn.fee_cents) > 0) {
+      const feeAcc = await ensureFeeIncomeAccount(tx, fromAcc.currency);
+      await postDoubleEntry(tx, {
+        transactionId: txn.id,
+        debitAccountId: feeAcc.id,
+        creditAccountId: fromAcc.id,
+        amountCents: Number(txn.fee_cents),
+        createdAt: now
+      });
+    }
+
+    await tx.update('transactions', { id: txn.id }, {
+      status: 'reversed',
+      reviewed_by_user_id: actorUser.id,
+      review_note: reason?.trim() || 'Reversed by Bank Officer',
+      settled_at: now
+    });
+
+    await writeAuditLog(tx, {
+      actorUserId: actorUser.id,
+      actorEmail: actorUser.email,
+      actorRole: actorUser.role,
+      action: 'TRANSFER_REVERSED',
+      targetType: 'transaction',
+      targetId: txn.reference_id,
+      details: `Reversed ${formatMoney(txn.amount_cents, txn.currency)} from ${toAcc.account_number} back to ${fromAcc.account_number}. ${reason || ''}`.trim()
+    });
+
+    return await tx.findOne('transactions', { id: txn.id });
+  });
+}
+
+/**
  * Admin Monthly Savings Interest Payout Batch (INR Savings accounts)
  */
 export async function runMonthlyInterestBatch({ actorUser }) {

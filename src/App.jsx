@@ -29,7 +29,8 @@ const PORTAL_NAV = {
     { id: 'deposit', label: 'Add Money (UPI/IMPS)', icon: PlusCircle },
     { id: 'transfer', label: 'Transfer & FX', icon: Send },
     { id: 'cards', label: 'RuPay Cards & Payees', icon: CreditCard },
-    { id: 'history', label: 'Statements & Ledger', icon: FileText }
+    { id: 'history', label: 'Statements & Ledger', icon: FileText },
+    { id: 'profile', label: 'Profile, Branch & Security', icon: UserCheck }
   ],
   bank: [
     { id: 'overview', label: 'Treasury & GL Overview', icon: LayoutDashboard },

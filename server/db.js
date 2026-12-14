@@ -138,6 +138,27 @@ export async function postDoubleEntry(txStore, { transactionId, debitAccountId, 
   });
 }
 
+export async function issueCardRecord(txStore, { account, user }) {
+  const validCurrency = getCurrencyMeta(account.currency).code;
+  const cardNumber = await generateUniqueCardNumber(txStore, validCurrency);
+  const expYear = String((new Date().getFullYear() + 5) % 100).padStart(2, '0');
+  const expMonth = String(new Date().getMonth() + 1).padStart(2, '0');
+  const cvv = String(crypto.randomInt(100, 999));
+
+  return await txStore.insert('cards', {
+    account_id: account.id,
+    user_id: user.id,
+    card_number: cardNumber,
+    cardholder_name: user.full_name.toUpperCase(),
+    network: validCurrency === 'INR' ? 'RuPay Platinum' : 'Visa Global Multi-Currency',
+    expiry: `${expMonth}/${expYear}`,
+    cvv,
+    status: 'active',
+    daily_spend_limit_cents: validCurrency === 'INR' ? 10000000 : 250000,
+    created_at: new Date().toISOString()
+  });
+}
+
 export async function createCustomerAccountRecord(txStore, { userId, branchId, accountType, accountName, currency = 'INR', dailyLimitCents }) {
   const validCurrency = getCurrencyMeta(currency).code;
   let branch = await txStore.findOne('branches', { id: branchId });
@@ -166,23 +187,7 @@ export async function createCustomerAccountRecord(txStore, { userId, branchId, a
   let card = null;
   if (accountType === 'checking' || accountType === 'business' || accountType === 'savings') {
     const user = await txStore.findOne('users', { id: userId });
-    const cardNumber = await generateUniqueCardNumber(txStore, validCurrency);
-    const expYear = String((new Date().getFullYear() + 5) % 100).padStart(2, '0');
-    const expMonth = String(new Date().getMonth() + 1).padStart(2, '0');
-    const cvv = String(crypto.randomInt(100, 999));
-
-    card = await txStore.insert('cards', {
-      account_id: account.id,
-      user_id: userId,
-      card_number: cardNumber,
-      cardholder_name: user.full_name.toUpperCase(),
-      network: validCurrency === 'INR' ? 'RuPay Platinum' : 'Visa Global Multi-Currency',
-      expiry: `${expMonth}/${expYear}`,
-      cvv,
-      status: 'active',
-      daily_spend_limit_cents: validCurrency === 'INR' ? 10000000 : 250000,
-      created_at: now
-    });
+    card = await issueCardRecord(txStore, { account, user });
   }
 
   return { account, card };
