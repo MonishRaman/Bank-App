@@ -142,3 +142,15 @@ CREATE INDEX IF NOT EXISTS idx_transactions_from ON transactions(from_account_id
 CREATE INDEX IF NOT EXISTS idx_transactions_to ON transactions(to_account_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_txn ON ledger_entries(transaction_id);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+
+-- Ensure Supabase API service_role can access all tables and sequences
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    GRANT USAGE ON SCHEMA public TO service_role;
+    GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO service_role;
+    GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role;
+  END IF;
+END $$;
