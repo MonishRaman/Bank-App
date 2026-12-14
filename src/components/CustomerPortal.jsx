@@ -30,6 +30,10 @@ import {
   getCurrencyMeta,
   toMinorUnits
 } from '../api';
+import UpiHub from './UpiHub';
+import WealthLoansHub from './WealthLoansHub';
+import ServicesHub from './ServicesHub';
+import AiAssistantDrawer from './AiAssistantDrawer';
 
 export default function CustomerPortal({
   user,
@@ -85,6 +89,10 @@ export default function CustomerPortal({
     applyBranchToAccounts: true
   });
   const [pwForm, setPwForm] = useState({ currentPassword: '', newPassword: '' });
+  const [analytics, setAnalytics] = useState(null);
+  const [securityInfo, setSecurityInfo] = useState(null);
+  const [txnPinInput, setTxnPinInput] = useState('');
+  const [cardControls, setCardControls] = useState({});
 
   // History filters
   const [txSearch, setTxSearch] = useState('');
@@ -92,12 +100,16 @@ export default function CustomerPortal({
 
   async function loadDashboard() {
     try {
-      const [dashRes, branchRes] = await Promise.all([
+      const [dashRes, branchRes, prodRes, secRes] = await Promise.all([
         apiFetch('/api/customer/dashboard'),
-        apiFetch('/api/branches')
+        apiFetch('/api/branches'),
+        apiFetch('/api/products/overview').catch(() => null),
+        apiFetch('/api/security/overview').catch(() => null)
       ]);
       setDashboard(dashRes);
       setBranches(branchRes.branches || []);
+      if (prodRes?.analytics) setAnalytics(prodRes.analytics);
+      if (secRes) setSecurityInfo(secRes);
       if (dashRes.accounts.length > 0) {
         setDepAccountId((prev) => prev || String(dashRes.accounts[0].id));
         setTrFromId((prev) => prev || String(dashRes.accounts[0].id));
@@ -502,12 +514,51 @@ export default function CustomerPortal({
                 <button className="btn btn-primary btn-sm" onClick={() => setActiveTab('transfer')}>
                   <Send size={14} /> Transfer
                 </button>
+                <button className="btn btn-outline btn-sm" onClick={() => setActiveTab('upi')}>
+                  UPI & QR
+                </button>
                 <button className="btn btn-outline btn-sm" onClick={() => { setJustCreatedAcc(null); setShowNewAccount(true); }}>
                   + New Account
                 </button>
               </div>
             </div>
+            {analytics && (
+              <div className="kpi-card">
+                <div className="kpi-label">Net Worth & Cashflow (INR)</div>
+                <div className="kpi-value mono" style={{ color: 'var(--primary)' }}>
+                  {formatCurrency(analytics.netWorthInrCents, 'INR', numberSystem)}
+                </div>
+                <div className="kpi-meta">
+                  In: <span className="mono">{formatCurrency(analytics.incomeInrCents, 'INR', numberSystem)}</span> • Out:{' '}
+                  <span className="mono">{formatCurrency(analytics.expenseInrCents, 'INR', numberSystem)}</span>
+                </div>
+              </div>
+            )}
           </div>
+
+          {analytics?.spendingByCategory?.length > 0 && (
+            <div className="panel" style={{ marginBottom: 20 }}>
+              <div className="panel-header">
+                <h3 className="panel-title">Spending Analytics by Category</h3>
+              </div>
+              <div className="panel-body" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                {analytics.spendingByCategory.map((cat) => {
+                  const pct = Math.min(100, Math.round((cat.amountCents / Math.max(1, analytics.expenseInrCents)) * 100));
+                  return (
+                    <div key={cat.category} style={{ padding: 12, border: '1px solid var(--border)', borderRadius: 10 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, marginBottom: 6 }}>
+                        <strong>{cat.category}</strong>
+                        <span className="mono">{formatCurrency(cat.amountCents, 'INR', numberSystem)}</span>
+                      </div>
+                      <div className="progress-track">
+                        <div className="progress-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
             <h3 style={{ margin: 0, fontSize: 16 }}>Your Bank Accounts (INR Primary & Multi-Currency)</h3>
@@ -1079,36 +1130,76 @@ export default function CustomerPortal({
                         </div>
 
                         {card.status !== 'cancelled' && (
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 8 }}>
-                            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Daily Spend Limit ({card.currency}):</span>
-                            <input
-                              className="input mono"
-                              type="number"
-                              min="1"
-                              style={{ width: 130, padding: '4px 8px', fontSize: 12.5 }}
-                              value={cardLimits[card.id] || ''}
-                              onChange={(e) => setCardLimits({ ...cardLimits, [card.id]: e.target.value })}
-                            />
-                            <button
-                              className="btn btn-outline btn-sm"
-                              onClick={async () => {
-                                setBanner({ type: '', text: '' });
-                                try {
-                                  await apiFetch(`/api/customer/cards/${card.id}/limit`, {
-                                    method: 'POST',
-                                    body: JSON.stringify({
-                                      dailySpendLimitCents: toMinorUnits(Number(cardLimits[card.id]), card.currency)
-                                    })
-                                  });
-                                  setBanner({ type: 'success', text: 'Card daily spend limit updated.' });
-                                  await loadDashboard();
-                                } catch (err) {
-                                  setBanner({ type: 'error', text: err.message });
-                                }
-                              }}
-                            >
-                              Update Limit
-                            </button>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Daily Spend Limit ({card.currency}):</span>
+                              <input
+                                className="input mono"
+                                type="number"
+                                min="1"
+                                style={{ width: 130, padding: '4px 8px', fontSize: 12.5 }}
+                                value={cardLimits[card.id] || ''}
+                                onChange={(e) => setCardLimits({ ...cardLimits, [card.id]: e.target.value })}
+                              />
+                              <button
+                                className="btn btn-outline btn-sm"
+                                onClick={async () => {
+                                  setBanner({ type: '', text: '' });
+                                  try {
+                                    await apiFetch(`/api/customer/cards/${card.id}/limit`, {
+                                      method: 'POST',
+                                      body: JSON.stringify({
+                                        dailySpendLimitCents: toMinorUnits(Number(cardLimits[card.id]), card.currency)
+                                      })
+                                    });
+                                    setBanner({ type: 'success', text: 'Card daily spend limit updated.' });
+                                    await loadDashboard();
+                                  } catch (err) {
+                                    setBanner({ type: 'error', text: err.message });
+                                  }
+                                }}
+                              >
+                                Update Limit
+                              </button>
+                            </div>
+                            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 12, padding: 8, background: 'var(--surface-muted)', borderRadius: 8 }}>
+                              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={cardControls[card.id]?.allowOnline ?? true}
+                                  onChange={async (e) => {
+                                    const next = { ...(cardControls[card.id] || { allowOnline: true, allowInternational: false, allowContactless: true }), allowOnline: e.target.checked };
+                                    setCardControls({ ...cardControls, [card.id]: next });
+                                    await apiFetch(`/api/cards/${card.id}/controls`, { method: 'PUT', body: JSON.stringify(next) }).catch(() => {});
+                                  }}
+                                />
+                                Online
+                              </label>
+                              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={cardControls[card.id]?.allowContactless ?? true}
+                                  onChange={async (e) => {
+                                    const next = { ...(cardControls[card.id] || { allowOnline: true, allowInternational: false, allowContactless: true }), allowContactless: e.target.checked };
+                                    setCardControls({ ...cardControls, [card.id]: next });
+                                    await apiFetch(`/api/cards/${card.id}/controls`, { method: 'PUT', body: JSON.stringify(next) }).catch(() => {});
+                                  }}
+                                />
+                                Contactless (NFC)
+                              </label>
+                              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={cardControls[card.id]?.allowInternational ?? false}
+                                  onChange={async (e) => {
+                                    const next = { ...(cardControls[card.id] || { allowOnline: true, allowInternational: false, allowContactless: true }), allowInternational: e.target.checked };
+                                    setCardControls({ ...cardControls, [card.id]: next });
+                                    await apiFetch(`/api/cards/${card.id}/controls`, { method: 'PUT', body: JSON.stringify(next) }).catch(() => {});
+                                  }}
+                                />
+                                International
+                              </label>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1413,9 +1504,69 @@ export default function CustomerPortal({
                   Update Portal Password
                 </button>
               </form>
+
+              <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '20px 0' }} />
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setBanner({ type: '', text: '' });
+                    try {
+                      await apiFetch('/api/security/txn-pin', { method: 'POST', body: JSON.stringify({ pin: txnPinInput }) });
+                      setTxnPinInput('');
+                      setBanner({ type: 'success', text: 'Transaction PIN saved.' });
+                      await loadDashboard();
+                    } catch (err) {
+                      setBanner({ type: 'error', text: err.message });
+                    }
+                  }}
+                  style={{ display: 'flex', gap: 8, alignItems: 'center' }}
+                >
+                  <input
+                    className="input mono"
+                    type="password"
+                    maxLength={6}
+                    required
+                    value={txnPinInput}
+                    onChange={(e) => setTxnPinInput(e.target.value)}
+                    placeholder={securityInfo?.hasTxnPin ? 'Update 4-6 digit Transaction PIN' : 'Set 4-6 digit Transaction PIN'}
+                  />
+                  <button className="btn btn-outline btn-sm">Save PIN</button>
+                </form>
+
+                <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: 10, border: '1px solid var(--border)', borderRadius: 8, fontSize: 13 }}>
+                  <span>Two-Factor OTP Verification (MFA)</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(securityInfo?.mfaEnabled)}
+                    onChange={async (e) => {
+                      await apiFetch('/api/security/mfa', { method: 'POST', body: JSON.stringify({ enabled: e.target.checked }) });
+                      await loadDashboard();
+                    }}
+                  />
+                </label>
+
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  Active Sessions: <strong>{securityInfo?.activeSessionsCount ?? 1}</strong> • Simulated Credit Score:{' '}
+                  <strong className="mono">{securityInfo?.creditScore ?? 765}</strong>
+                </div>
+              </div>
             </div>
           </div>
         </div>
+      )}
+
+      {activeTab === 'upi' && (
+        <UpiHub numberSystem={numberSystem} onOpenReceipt={onOpenReceipt} onDataChanged={loadDashboard} />
+      )}
+
+      {activeTab === 'wealth' && (
+        <WealthLoansHub accounts={accounts} numberSystem={numberSystem} onDataChanged={loadDashboard} />
+      )}
+
+      {activeTab === 'services' && (
+        <ServicesHub accounts={accounts} cards={cards} numberSystem={numberSystem} onOpenReceipt={onOpenReceipt} onDataChanged={loadDashboard} />
       )}
 
       {showNewAccount && (
@@ -1493,6 +1644,7 @@ export default function CustomerPortal({
           </div>
         </div>
       )}
+      <AiAssistantDrawer />
     </div>
   );
 }

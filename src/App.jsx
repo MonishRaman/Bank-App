@@ -14,21 +14,33 @@ import {
   LogOut,
   Building2,
   ShieldCheck,
-  UserCheck
+  UserCheck,
+  QrCode,
+  PiggyBank,
+  Receipt,
+  Bell,
+  FileCheck2,
+  LifeBuoy
 } from 'lucide-react';
-import { apiFetch, CURRENCY_LIST, getStoredToken, setStoredToken } from './api';
+import { apiFetch, CURRENCY_LIST, formatDateTime, getStoredToken, setStoredToken } from './api';
 import AuthView from './components/AuthView';
 import CustomerPortal from './components/CustomerPortal';
 import BankPortal from './components/BankPortal';
 import AdminPortal from './components/AdminPortal';
+import RiskCompliancePortal from './components/RiskCompliancePortal';
+import TreasuryBranchPortal from './components/TreasuryBranchPortal';
+import SupportDeskPortal from './components/SupportDeskPortal';
 import ReceiptModal from './components/ReceiptModal';
 
 const PORTAL_NAV = {
   customer: [
-    { id: 'overview', label: 'Accounts Overview', icon: LayoutDashboard },
+    { id: 'overview', label: 'Accounts & Analytics', icon: LayoutDashboard },
+    { id: 'upi', label: 'UPI & QR Hub', icon: QrCode },
     { id: 'deposit', label: 'Add Money (UPI/IMPS)', icon: PlusCircle },
     { id: 'transfer', label: 'Transfer & FX', icon: Send },
     { id: 'cards', label: 'RuPay Cards & Payees', icon: CreditCard },
+    { id: 'wealth', label: 'FD, RD & Loans', icon: PiggyBank },
+    { id: 'services', label: 'BBPS, ATM, Cheques & Help', icon: Receipt },
     { id: 'history', label: 'Statements & Ledger', icon: FileText },
     { id: 'profile', label: 'Profile, Branch & Security', icon: UserCheck }
   ],
@@ -39,6 +51,18 @@ const PORTAL_NAV = {
     { id: 'customers', label: 'Customers & KYC', icon: Users },
     { id: 'transactions', label: 'All Bank Transactions', icon: FileText }
   ],
+  risk: [
+    { id: 'risk', label: 'Fraud & Risk Intelligence', icon: ShieldAlert }
+  ],
+  compliance: [
+    { id: 'compliance', label: 'Compliance & AML Screening', icon: FileCheck2 }
+  ],
+  treasury: [
+    { id: 'treasury', label: 'Treasury, Loans & Branches', icon: Building2 }
+  ],
+  support: [
+    { id: 'support', label: 'Customer Support & Disputes', icon: LifeBuoy }
+  ],
   admin: [
     { id: 'overview', label: 'Core Health, Supabase & GL', icon: LayoutDashboard },
     { id: 'users', label: 'Staff & User Access', icon: Users },
@@ -48,7 +72,11 @@ const PORTAL_NAV = {
 };
 
 function defaultPortalForRole(role) {
-  if (role === 'admin') return 'admin';
+  if (role === 'admin' || role === 'auditor') return 'admin';
+  if (role === 'fraud_analyst') return 'risk';
+  if (role === 'compliance_officer') return 'compliance';
+  if (role === 'treasury_officer' || role === 'branch_manager') return 'treasury';
+  if (role === 'support_agent') return 'support';
   if (role === 'bank_teller' || role === 'bank_officer') return 'bank';
   return 'customer';
 }
@@ -61,10 +89,24 @@ export default function App() {
   const [receiptTxnId, setReceiptTxnId] = useState(null);
   const [pendingBadge, setPendingBadge] = useState(0);
   const [dbMode, setDbMode] = useState('local_sqlite');
+  const [notifications, setNotifications] = useState([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [showNotifs, setShowNotifs] = useState(false);
 
   // Primary INR currency + multi-currency display format switcher
   const [displayCurrency, setDisplayCurrency] = useState('INR');
   const [numberSystem, setNumberSystem] = useState('indian'); // 'indian' (1,00,000) | 'intl' (100,000)
+
+  async function refreshNotifications() {
+    if (!getStoredToken()) return;
+    try {
+      const res = await apiFetch('/api/notifications');
+      setNotifications(res.notifications || []);
+      setUnreadCount(res.unreadCount || 0);
+    } catch {
+      // ignore
+    }
+  }
 
   useEffect(() => {
     apiFetch('/api/health')
@@ -82,6 +124,7 @@ export default function App() {
       .then((res) => {
         setUser(res.user);
         setPortal(defaultPortalForRole(res.user.role));
+        refreshNotifications();
       })
       .catch(() => {
         setStoredToken(null);
@@ -89,11 +132,32 @@ export default function App() {
       .finally(() => setBooting(false));
   }, []);
 
+  useEffect(() => {
+    const token = getStoredToken();
+    if (!user || !token) return;
+    const timer = setInterval(refreshNotifications, 15000);
+    let es = null;
+    try {
+      es = new EventSource(`/api/events/stream?token=${encodeURIComponent(token)}`);
+      es.addEventListener('notification', () => {
+        refreshNotifications();
+      });
+    } catch {
+      // fallback polling handles updates
+    }
+    return () => {
+      clearInterval(timer);
+      es?.close();
+    };
+  }, [user?.id]);
+
   function handleAuthenticated(token, loggedInUser) {
     setStoredToken(token);
     setUser(loggedInUser);
-    setPortal(defaultPortalForRole(loggedInUser.role));
-    setActiveTab('overview');
+    const nextPortal = defaultPortalForRole(loggedInUser.role);
+    setPortal(nextPortal);
+    setActiveTab(PORTAL_NAV[nextPortal][0].id);
+    refreshNotifications();
   }
 
   async function handleLogout() {
@@ -125,9 +189,37 @@ export default function App() {
   const portalLabel =
     portal === 'admin'
       ? 'System Admin Side'
+      : portal === 'risk'
+      ? 'Fraud & Risk Intelligence'
+      : portal === 'compliance'
+      ? 'Compliance & AML Portal'
+      : portal === 'treasury'
+      ? 'Treasury & Branch Network'
+      : portal === 'support'
+      ? 'Customer Support Desk'
       : portal === 'bank'
       ? 'Bank Operations Side'
       : 'Customer Banking Side';
+
+  const switchablePortals =
+    user.role === 'admin' || user.role === 'auditor'
+      ? [
+          { id: 'admin', label: 'Admin' },
+          { id: 'bank', label: 'Bank Ops' },
+          { id: 'risk', label: 'Risk' },
+          { id: 'compliance', label: 'AML' },
+          { id: 'treasury', label: 'Treasury' },
+          { id: 'support', label: 'Support' }
+        ]
+      : user.role === 'bank_officer' || user.role === 'branch_manager'
+      ? [
+          { id: 'bank', label: 'Bank Ops' },
+          { id: 'treasury', label: 'Treasury' },
+          { id: 'risk', label: 'Risk' },
+          { id: 'compliance', label: 'AML' },
+          { id: 'support', label: 'Support' }
+        ]
+      : [];
 
   const initials = user.full_name
     .split(' ')
@@ -158,28 +250,21 @@ export default function App() {
           <span>{portalLabel}</span>
         </div>
 
-        {user.role === 'admin' && (
+        {switchablePortals.length > 0 && (
           <div style={{ marginTop: 10, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-            <button
-              className={`btn btn-sm ${portal === 'admin' ? 'btn-primary' : 'btn-ghost'}`}
-              style={{ color: '#fff', border: '1px solid rgba(255,255,255,0.12)' }}
-              onClick={() => {
-                setPortal('admin');
-                setActiveTab('overview');
-              }}
-            >
-              Admin
-            </button>
-            <button
-              className={`btn btn-sm ${portal === 'bank' ? 'btn-primary' : 'btn-ghost'}`}
-              style={{ color: '#fff', border: '1px solid rgba(255,255,255,0.12)' }}
-              onClick={() => {
-                setPortal('bank');
-                setActiveTab('overview');
-              }}
-            >
-              Bank Ops
-            </button>
+            {switchablePortals.map((sp) => (
+              <button
+                key={sp.id}
+                className={`btn btn-sm ${portal === sp.id ? 'btn-primary' : 'btn-ghost'}`}
+                style={{ color: '#fff', border: '1px solid rgba(255,255,255,0.12)' }}
+                onClick={() => {
+                  setPortal(sp.id);
+                  setActiveTab(PORTAL_NAV[sp.id][0].id);
+                }}
+              >
+                {sp.label}
+              </button>
+            ))}
           </div>
         )}
 
@@ -261,6 +346,55 @@ export default function App() {
             <span className={`badge ${isSupabase ? 'badge-green' : 'badge-amber'}`}>
               {isSupabase ? 'Supabase Cloud' : 'Local SQLite'}
             </span>
+            <div style={{ position: 'relative' }}>
+              <button
+                className="btn btn-outline btn-sm"
+                onClick={async () => {
+                  const next = !showNotifs;
+                  setShowNotifs(next);
+                  if (next && unreadCount > 0) {
+                    await apiFetch('/api/notifications/read-all', { method: 'POST' }).catch(() => {});
+                    setUnreadCount(0);
+                  }
+                }}
+                title="Real-Time Notifications"
+              >
+                <Bell size={15} />
+                {unreadCount > 0 && <span className="badge badge-red">{unreadCount}</span>}
+              </button>
+              {showNotifs && (
+                <div
+                  className="panel"
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: 40,
+                    width: 320,
+                    zIndex: 110,
+                    boxShadow: '0 14px 32px rgba(15, 23, 42, 0.18)',
+                    marginBottom: 0
+                  }}
+                >
+                  <div className="panel-header" style={{ padding: '10px 14px' }}>
+                    <strong style={{ fontSize: 13 }}>Notifications</strong>
+                    <button className="btn btn-ghost btn-sm" onClick={() => setShowNotifs(false)}>Close</button>
+                  </div>
+                  <div className="panel-body" style={{ maxHeight: 280, overflowY: 'auto', padding: 10 }}>
+                    {notifications.length === 0 ? (
+                      <div style={{ fontSize: 12.5, color: 'var(--text-muted)', padding: 8 }}>No notifications yet.</div>
+                    ) : (
+                      notifications.map((n) => (
+                        <div key={n.id} style={{ padding: 8, borderBottom: '1px solid var(--border)', fontSize: 12 }}>
+                          <div style={{ fontWeight: 700 }}>{n.title}</div>
+                          <div style={{ color: 'var(--text-secondary)' }}>{n.message}</div>
+                          <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2 }}>{formatDateTime(n.created_at)}</div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </header>
 
@@ -286,6 +420,12 @@ export default function App() {
               numberSystem={numberSystem}
             />
           )}
+          {portal === 'risk' && <RiskCompliancePortal user={user} mode="risk" />}
+          {portal === 'compliance' && <RiskCompliancePortal user={user} mode="compliance" />}
+          {portal === 'treasury' && (
+            <TreasuryBranchPortal user={user} displayCurrency={displayCurrency} numberSystem={numberSystem} />
+          )}
+          {portal === 'support' && <SupportDeskPortal user={user} />}
           {portal === 'admin' && (
             <AdminPortal
               activeTab={activeTab}

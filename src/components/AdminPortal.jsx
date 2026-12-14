@@ -484,6 +484,12 @@ export default function AdminPortal({ activeTab, displayCurrency = 'INR', number
                     <select className="select" value={staffForm.role} onChange={(e) => setStaffForm({ ...staffForm, role: e.target.value })}>
                       <option value="bank_teller">Bank Teller</option>
                       <option value="bank_officer">Bank Officer</option>
+                      <option value="branch_manager">Branch Manager</option>
+                      <option value="compliance_officer">Compliance Officer (KYC/AML)</option>
+                      <option value="fraud_analyst">Fraud Analyst</option>
+                      <option value="treasury_officer">Treasury Officer</option>
+                      <option value="support_agent">Support Agent</option>
+                      <option value="auditor">Auditor (Read-Only)</option>
                       <option value="admin">System Admin</option>
                     </select>
                   </div>

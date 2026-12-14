@@ -13,6 +13,12 @@ import {
   getRateToInr,
   toMajorUnits
 } from '../shared/currencies.js';
+import {
+  assessTransactionRisk,
+  recordFraudAlertIfNeeded,
+  notifyUser,
+  emitBankEvent
+} from './services/riskAndEvents.js';
 
 export async function getFxRatesMap(txStore = store) {
   const rows = await txStore.findMany('fx_rates', {}, { orderBy: 'currency_code', ascending: true });
@@ -70,7 +76,7 @@ async function ensureFeeIncomeAccount(txStore, currency) {
   return acc;
 }
 
-async function ensureCurrencyVaultAccount(txStore, currency) {
+export async function ensureCurrencyVaultAccount(txStore, currency) {
   const code = getCurrencyMeta(currency).code;
   const num = code === 'INR' ? 'GL-CASH-VAULT' : `GL-CASH-VAULT-${code}`;
   let acc = await txStore.findOne('accounts', { account_number: num, is_internal_gl: 1 });
@@ -253,7 +259,13 @@ export async function transferMoney({ actorUser, fromAccountId, toAccountNumber,
 
     const inrEquivCents = convertMinor(amountCents, fromAcc.currency, 'INR', fxMap);
     const isOwnAccountTransfer = fromAcc.user_id === toAcc.user_id;
-    const requiresOfficerReview = !isOwnAccountTransfer && inrEquivCents >= settings.highValueThresholdCents;
+    const risk = isOwnAccountTransfer
+      ? { riskScore: 5, factors: [], action: 'normal' }
+      : await assessTransactionRisk(tx, { actorUser, fromAcc, toAcc, inrEquivCents, rail: normalizedRail });
+
+    const requiresOfficerReview =
+      !isOwnAccountTransfer &&
+      (inrEquivCents >= settings.highValueThresholdCents || risk.action === 'officer_review' || risk.action === 'block_investigate');
     const status = requiresOfficerReview ? 'pending_review' : 'completed';
 
     const txnType = isCrossCurrency ? 'fx_transfer' : isWireOrRtgs ? 'wire_transfer' : 'internal_transfer';
@@ -337,8 +349,32 @@ export async function transferMoney({ actorUser, fromAccountId, toAccountNumber,
       action: requiresOfficerReview ? 'HIGH_VALUE_TRANSFER_QUEUED' : 'TRANSFER_EXECUTED',
       targetType: 'transaction',
       targetId: referenceId,
-      details: `${fromAcc.account_number} (${formatMoney(amountCents, fromAcc.currency)}) -> ${toAcc.account_number} (${formatMoney(targetAmountCents, toAcc.currency)}) [${status}]`
+      details: `${fromAcc.account_number} (${formatMoney(amountCents, fromAcc.currency)}) -> ${toAcc.account_number} (${formatMoney(targetAmountCents, toAcc.currency)}) [${status}] (Risk: ${risk.riskScore})`
     });
+
+    await recordFraudAlertIfNeeded(tx, {
+      userId: actorUser.id,
+      transactionId: txn.id,
+      riskScore: risk.riskScore,
+      factors: risk.factors,
+      alertType: risk.action === 'block_investigate' ? 'HIGH_RISK_HOLD' : 'TRANSFER_RISK'
+    });
+
+    await notifyUser(tx, {
+      userId: fromAcc.user_id,
+      title: requiresOfficerReview ? 'Transfer Under Compliance Review' : 'Transfer Sent',
+      message: `${formatMoney(amountCents, fromAcc.currency)} via ${normalizedRail} (${referenceId}) is ${status.replace('_', ' ')}.`,
+      severity: requiresOfficerReview ? 'warn' : 'success'
+    });
+    if (status === 'completed' && toAcc.user_id && toAcc.user_id !== fromAcc.user_id) {
+      await notifyUser(tx, {
+        userId: toAcc.user_id,
+        title: 'Incoming Transfer Credited',
+        message: `Received ${formatMoney(targetAmountCents, toAcc.currency)} via ${normalizedRail} (${referenceId}).`,
+        severity: 'success'
+      });
+    }
+    emitBankEvent([fromAcc.user_id, toAcc.user_id].filter(Boolean), 'balance_update', { referenceId });
 
     return txn;
   });
@@ -429,6 +465,9 @@ export async function reviewPendingTransaction({ actorUser, transactionId, decis
     if (!txn) throw new Error('Transaction not found');
     if (txn.status !== 'pending_review') {
       throw new Error(`Transaction is already ${txn.status}`);
+    }
+    if (txn.initiated_by_user_id === actorUser.id && actorUser.role !== 'admin') {
+      throw new Error('Maker-checker policy: an employee cannot approve or reject their own initiated transfer');
     }
 
     const fromAcc = await tx.findOne('accounts', { id: txn.from_account_id });

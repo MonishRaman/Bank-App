@@ -47,15 +47,58 @@ const NUMERIC_COLUMNS = new Set([
   'actor_user_id',
   'initiated_by_user_id',
   'reviewed_by_user_id',
+  'linked_account_id',
+  'funding_account_id',
+  'requester_user_id',
+  'payer_user_id',
+  'assigned_to_user_id',
+  'related_txn_id',
+  'ticket_id',
+  'sender_user_id',
+  'owner_user_id',
+  'last_txn_id',
+  'card_id',
   'balance_cents',
   'available_cents',
   'daily_limit_cents',
   'daily_spend_limit_cents',
+  'atm_limit_cents',
   'amount_cents',
   'target_amount_cents',
   'fee_cents',
   'balance_after_cents',
+  'principal_cents',
+  'maturity_amount_cents',
+  'monthly_installment_cents',
+  'total_deposited_cents',
+  'outstanding_cents',
+  'emi_cents',
+  'cash_available_cents',
+  'total_volume_cents',
+  'interest_rate_bps',
+  'tenure_months',
+  'installments_paid',
+  'emis_paid',
+  'credit_score_snapshot',
+  'credit_score',
+  'risk_score',
+  'failed_pin_attempts',
+  'fee_bps',
   'is_internal_gl',
+  'is_senior_citizen',
+  'auto_renew',
+  'is_autopay',
+  'allow_online',
+  'allow_international',
+  'allow_contactless',
+  'pan_verified',
+  'aadhaar_verified',
+  'pep_match',
+  'sanctions_match',
+  'is_read',
+  'is_internal',
+  'mfa_enabled',
+  'is_trusted',
   'fx_rate',
   'rate_to_inr'
 ]);
@@ -96,7 +139,7 @@ function initSqliteSchema(db) {
       password_hash TEXT NOT NULL,
       full_name TEXT NOT NULL,
       phone TEXT,
-      role TEXT NOT NULL CHECK(role IN ('customer', 'bank_teller', 'bank_officer', 'admin')),
+      role TEXT NOT NULL CHECK(role IN ('customer', 'bank_teller', 'bank_officer', 'admin', 'branch_manager', 'compliance_officer', 'fraud_analyst', 'treasury_officer', 'auditor', 'support_agent')),
       status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
       kyc_status TEXT NOT NULL DEFAULT 'standard' CHECK(kyc_status IN ('pending', 'standard', 'verified', 'rejected')),
       dob TEXT,
@@ -148,7 +191,7 @@ function initSqliteSchema(db) {
     CREATE TABLE IF NOT EXISTS transactions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       reference_id TEXT UNIQUE NOT NULL,
-      type TEXT NOT NULL CHECK(type IN ('deposit', 'withdrawal', 'internal_transfer', 'wire_transfer', 'fx_transfer', 'fee', 'interest_payout', 'teller_deposit', 'teller_withdrawal', 'capital_injection')),
+      type TEXT NOT NULL CHECK(type IN ('deposit', 'withdrawal', 'internal_transfer', 'wire_transfer', 'fx_transfer', 'fee', 'interest_payout', 'teller_deposit', 'teller_withdrawal', 'capital_injection', 'upi_transfer', 'bill_payment', 'fd_booking', 'fd_payout', 'rd_installment', 'loan_disbursement', 'loan_repayment', 'atm_withdrawal', 'cheque_clearing', 'merchant_payment', 'refund')),
       rail TEXT NOT NULL DEFAULT 'IMPS',
       from_account_id INTEGER REFERENCES accounts(id),
       to_account_id INTEGER REFERENCES accounts(id),
@@ -158,7 +201,7 @@ function initSqliteSchema(db) {
       target_amount_cents INTEGER,
       fx_rate REAL DEFAULT 1.0,
       fee_cents INTEGER NOT NULL DEFAULT 0,
-      status TEXT NOT NULL CHECK(status IN ('completed', 'pending_review', 'rejected', 'reversed')),
+      status TEXT NOT NULL CHECK(status IN ('completed', 'pending_review', 'rejected', 'reversed', 'pending', 'processing', 'failed', 'expired')),
       description TEXT,
       initiated_by_user_id INTEGER REFERENCES users(id),
       reviewed_by_user_id INTEGER REFERENCES users(id),
@@ -213,7 +256,322 @@ function initSqliteSchema(db) {
       details TEXT,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS upi_profiles (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER UNIQUE NOT NULL REFERENCES users(id),
+      upi_id TEXT UNIQUE NOT NULL,
+      linked_account_id INTEGER NOT NULL REFERENCES accounts(id),
+      upi_pin_hash TEXT,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS upi_collect_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      requester_user_id INTEGER NOT NULL REFERENCES users(id),
+      requester_upi_id TEXT NOT NULL,
+      payer_upi_id TEXT NOT NULL,
+      payer_user_id INTEGER REFERENCES users(id),
+      account_id INTEGER REFERENCES accounts(id),
+      amount_cents INTEGER NOT NULL,
+      note TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      transaction_id INTEGER REFERENCES transactions(id),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS fixed_deposits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      funding_account_id INTEGER NOT NULL REFERENCES accounts(id),
+      td_number TEXT UNIQUE NOT NULL,
+      principal_cents INTEGER NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      interest_rate_bps INTEGER NOT NULL,
+      tenure_months INTEGER NOT NULL,
+      is_senior_citizen INTEGER NOT NULL DEFAULT 0,
+      auto_renew INTEGER NOT NULL DEFAULT 0,
+      maturity_action TEXT NOT NULL DEFAULT 'credit_account',
+      maturity_amount_cents INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      starts_at TEXT NOT NULL,
+      matures_at TEXT NOT NULL,
+      closed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS recurring_deposits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      funding_account_id INTEGER NOT NULL REFERENCES accounts(id),
+      rd_number TEXT UNIQUE NOT NULL,
+      monthly_installment_cents INTEGER NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      interest_rate_bps INTEGER NOT NULL,
+      tenure_months INTEGER NOT NULL,
+      installments_paid INTEGER NOT NULL DEFAULT 1,
+      total_deposited_cents INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      next_due_at TEXT NOT NULL,
+      matures_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS loans (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      account_id INTEGER NOT NULL REFERENCES accounts(id),
+      loan_number TEXT UNIQUE NOT NULL,
+      loan_type TEXT NOT NULL,
+      principal_cents INTEGER NOT NULL,
+      outstanding_cents INTEGER NOT NULL,
+      interest_rate_bps INTEGER NOT NULL,
+      tenure_months INTEGER NOT NULL,
+      emi_cents INTEGER NOT NULL,
+      emis_paid INTEGER NOT NULL DEFAULT 0,
+      credit_score_snapshot INTEGER NOT NULL DEFAULT 750,
+      status TEXT NOT NULL DEFAULT 'applied',
+      purpose TEXT,
+      reviewed_by_user_id INTEGER REFERENCES users(id),
+      created_at TEXT NOT NULL,
+      disbursed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS bill_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      account_id INTEGER NOT NULL REFERENCES accounts(id),
+      category TEXT NOT NULL,
+      biller_name TEXT NOT NULL,
+      consumer_number TEXT NOT NULL,
+      amount_cents INTEGER NOT NULL,
+      is_autopay INTEGER NOT NULL DEFAULT 0,
+      frequency TEXT NOT NULL DEFAULT 'once',
+      next_run_at TEXT,
+      status TEXT NOT NULL DEFAULT 'completed',
+      transaction_id INTEGER REFERENCES transactions(id),
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS scheduled_transfers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      from_account_id INTEGER NOT NULL REFERENCES accounts(id),
+      to_account_number TEXT NOT NULL,
+      amount_cents INTEGER NOT NULL,
+      rail TEXT NOT NULL DEFAULT 'NEFT',
+      description TEXT,
+      frequency TEXT NOT NULL DEFAULT 'once',
+      next_run_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      last_txn_id INTEGER REFERENCES transactions(id),
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS card_controls (
+      card_id INTEGER PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE,
+      allow_online INTEGER NOT NULL DEFAULT 1,
+      allow_international INTEGER NOT NULL DEFAULT 0,
+      allow_contactless INTEGER NOT NULL DEFAULT 1,
+      atm_limit_cents INTEGER NOT NULL DEFAULT 5000000,
+      blocked_mcc_categories TEXT DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS fraud_alerts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      transaction_id INTEGER REFERENCES transactions(id),
+      alert_type TEXT NOT NULL,
+      risk_score INTEGER NOT NULL DEFAULT 0,
+      severity TEXT NOT NULL DEFAULT 'medium',
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open',
+      assigned_to_user_id INTEGER REFERENCES users(id),
+      resolution_note TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS compliance_cases (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      case_type TEXT NOT NULL,
+      risk_rating TEXT NOT NULL DEFAULT 'low',
+      pan_verified INTEGER NOT NULL DEFAULT 0,
+      aadhaar_verified INTEGER NOT NULL DEFAULT 0,
+      pep_match INTEGER NOT NULL DEFAULT 0,
+      sanctions_match INTEGER NOT NULL DEFAULT 0,
+      notes TEXT,
+      status TEXT NOT NULL DEFAULT 'open',
+      assigned_to_user_id INTEGER REFERENCES users(id),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS support_tickets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_number TEXT UNIQUE NOT NULL,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      category TEXT NOT NULL,
+      related_txn_id INTEGER REFERENCES transactions(id),
+      subject TEXT NOT NULL,
+      description TEXT NOT NULL,
+      priority TEXT NOT NULL DEFAULT 'medium',
+      status TEXT NOT NULL DEFAULT 'open',
+      assigned_to_user_id INTEGER REFERENCES users(id),
+      resolution_note TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ticket_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_id INTEGER NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+      sender_user_id INTEGER NOT NULL REFERENCES users(id),
+      sender_role TEXT NOT NULL,
+      is_internal INTEGER NOT NULL DEFAULT 0,
+      message TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      channel TEXT NOT NULL DEFAULT 'in_app',
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'info',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cheques (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      account_id INTEGER NOT NULL REFERENCES accounts(id),
+      cheque_number TEXT UNIQUE NOT NULL,
+      payee_name TEXT,
+      amount_cents INTEGER DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'issued',
+      issued_at TEXT NOT NULL,
+      cleared_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS atms (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      atm_code TEXT UNIQUE NOT NULL,
+      branch_id INTEGER REFERENCES branches(id),
+      location_name TEXT NOT NULL,
+      cash_available_cents INTEGER NOT NULL DEFAULT 50000000,
+      status TEXT NOT NULL DEFAULT 'online',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_security (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      txn_pin_hash TEXT,
+      mfa_enabled INTEGER NOT NULL DEFAULT 0,
+      failed_pin_attempts INTEGER NOT NULL DEFAULT 0,
+      locked_until TEXT,
+      credit_score INTEGER NOT NULL DEFAULT 765,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS trusted_devices (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      device_label TEXT NOT NULL,
+      ip_address TEXT,
+      user_agent TEXT,
+      last_seen_at TEXT NOT NULL,
+      is_trusted INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS merchants (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      owner_user_id INTEGER NOT NULL REFERENCES users(id),
+      account_id INTEGER NOT NULL REFERENCES accounts(id),
+      merchant_code TEXT UNIQUE NOT NULL,
+      business_name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'Retail',
+      qr_vpa TEXT UNIQUE NOT NULL,
+      total_volume_cents INTEGER NOT NULL DEFAULT 0,
+      fee_bps INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL
+    );
   `);
+
+  upgradeSqliteCheckConstraints(db);
+}
+
+function upgradeSqliteCheckConstraints(db) {
+  const userTbl = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
+  if (userTbl?.sql && !userTbl.sql.includes('fraud_analyst')) {
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      BEGIN TRANSACTION;
+      CREATE TABLE users_v2 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        full_name TEXT NOT NULL,
+        phone TEXT,
+        role TEXT NOT NULL CHECK(role IN ('customer', 'bank_teller', 'bank_officer', 'admin', 'branch_manager', 'compliance_officer', 'fraud_analyst', 'treasury_officer', 'auditor', 'support_agent')),
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
+        kyc_status TEXT NOT NULL DEFAULT 'standard' CHECK(kyc_status IN ('pending', 'standard', 'verified', 'rejected')),
+        dob TEXT,
+        national_id TEXT,
+        pan_number TEXT,
+        address TEXT,
+        preferred_currency TEXT NOT NULL DEFAULT 'INR',
+        branch_id INTEGER REFERENCES branches(id),
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO users_v2 SELECT * FROM users;
+      DROP TABLE users;
+      ALTER TABLE users_v2 RENAME TO users;
+      COMMIT;
+      PRAGMA foreign_keys = ON;
+    `);
+  }
+
+  const txnTbl = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='transactions'").get();
+  if (txnTbl?.sql && !txnTbl.sql.includes('upi_transfer')) {
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      BEGIN TRANSACTION;
+      CREATE TABLE transactions_v2 (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        reference_id TEXT UNIQUE NOT NULL,
+        type TEXT NOT NULL CHECK(type IN ('deposit', 'withdrawal', 'internal_transfer', 'wire_transfer', 'fx_transfer', 'fee', 'interest_payout', 'teller_deposit', 'teller_withdrawal', 'capital_injection', 'upi_transfer', 'bill_payment', 'fd_booking', 'fd_payout', 'rd_installment', 'loan_disbursement', 'loan_repayment', 'atm_withdrawal', 'cheque_clearing', 'merchant_payment', 'refund')),
+        rail TEXT NOT NULL DEFAULT 'IMPS',
+        from_account_id INTEGER REFERENCES accounts(id),
+        to_account_id INTEGER REFERENCES accounts(id),
+        currency TEXT NOT NULL DEFAULT 'INR',
+        amount_cents INTEGER NOT NULL,
+        target_currency TEXT,
+        target_amount_cents INTEGER,
+        fx_rate REAL DEFAULT 1.0,
+        fee_cents INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK(status IN ('completed', 'pending_review', 'rejected', 'reversed', 'pending', 'processing', 'failed', 'expired')),
+        description TEXT,
+        initiated_by_user_id INTEGER REFERENCES users(id),
+        reviewed_by_user_id INTEGER REFERENCES users(id),
+        review_note TEXT,
+        created_at TEXT NOT NULL,
+        settled_at TEXT
+      );
+      INSERT INTO transactions_v2 SELECT * FROM transactions;
+      DROP TABLE transactions;
+      ALTER TABLE transactions_v2 RENAME TO transactions;
+      COMMIT;
+      PRAGMA foreign_keys = ON;
+    `);
+  }
 }
 
 function sqliteHasRequiredSchema(db) {

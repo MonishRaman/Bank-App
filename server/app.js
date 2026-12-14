@@ -31,6 +31,10 @@ import {
   verifyAccountingIntegrity
 } from './bankingEngine.js';
 import { CURRENCY_LIST, getCurrencyMeta, convertMinor } from '../shared/currencies.js';
+import { seedEcosystemDefaults, claimIdempotencyKey } from './services/ecosystemEngine.js';
+import { createUpiRouter } from './routes/upiRoutes.js';
+import { createProductsRouter } from './routes/productsRoutes.js';
+import { createOperationsRouter } from './routes/operationsRoutes.js';
 
 const MODULE_DIR = import.meta.url ? path.dirname(fileURLToPath(import.meta.url)) : process.cwd();
 
@@ -40,6 +44,7 @@ export function ensureReady() {
     readyPromise = (async () => {
       await initStore();
       await seedIfEmpty();
+      await seedEcosystemDefaults();
     })().catch((err) => {
       readyPromise = null;
       throw err;
@@ -528,7 +533,10 @@ app.post('/api/customer/deposit', authenticate, async (req, res) => {
 });
 
 app.post('/api/customer/transfer', authenticate, async (req, res) => {
+  let releaseKey = null;
   try {
+    const idem = req.headers['x-idempotency-key'];
+    if (idem) releaseKey = claimIdempotencyKey(`transfer:${req.user.id}:${idem}`);
     const { fromAccountId, toAccountNumber, amountCents, rail, description } = req.body || {};
     const txn = await transferMoney({
       actorUser: req.user,
@@ -540,6 +548,7 @@ app.post('/api/customer/transfer', authenticate, async (req, res) => {
     });
     res.status(201).json({ transaction: txn });
   } catch (err) {
+    releaseKey?.();
     res.status(400).json({ error: err.message });
   }
 });
@@ -771,7 +780,7 @@ app.get('/api/customer/transactions/:id/ledger', authenticate, async (req, res) 
 // BANK OPERATIONS / TELLER / OFFICER ROUTES
 // ==========================================
 
-app.get('/api/bank/overview', authenticate, requireRole('bank_teller', 'bank_officer', 'admin'), async (req, res) => {
+app.get('/api/bank/overview', authenticate, requireRole('bank_teller', 'bank_officer', 'branch_manager', 'auditor', 'admin'), async (req, res) => {
   try {
     const allAccounts = await store.findMany('accounts', {}, { orderBy: 'id', ascending: true });
     const glAccounts = allAccounts.filter((a) => a.is_internal_gl === 1);
@@ -813,7 +822,7 @@ app.get('/api/bank/overview', authenticate, requireRole('bank_teller', 'bank_off
   }
 });
 
-app.get('/api/bank/customers', authenticate, requireRole('bank_teller', 'bank_officer', 'admin'), async (req, res) => {
+app.get('/api/bank/customers', authenticate, requireRole('bank_teller', 'bank_officer', 'branch_manager', 'compliance_officer', 'fraud_analyst', 'auditor', 'admin'), async (req, res) => {
   try {
     const q = String(req.query.q || '').trim().toLowerCase();
     const customers = await store.findMany('users', { role: 'customer' }, { orderBy: 'created_at', ascending: false });
@@ -1010,7 +1019,7 @@ app.post('/api/bank/accounts/:accountId/status', authenticate, requireRole('bank
   }
 });
 
-app.get('/api/bank/customers/:userId', authenticate, requireRole('bank_teller', 'bank_officer', 'admin'), async (req, res) => {
+app.get('/api/bank/customers/:userId', authenticate, requireRole('bank_teller', 'bank_officer', 'branch_manager', 'compliance_officer', 'fraud_analyst', 'auditor', 'admin'), async (req, res) => {
   try {
     const userId = Number(req.params.userId);
     const customer = await store.findOne('users', { id: userId, role: 'customer' });
@@ -1439,7 +1448,7 @@ app.post('/api/bank/users/:userId/kyc', authenticate, requireRole('bank_officer'
   }
 });
 
-app.post('/api/bank/transactions/:id/review', authenticate, requireRole('bank_officer', 'admin'), async (req, res) => {
+app.post('/api/bank/transactions/:id/review', authenticate, requireRole('bank_officer', 'branch_manager', 'admin'), async (req, res) => {
   try {
     const { decision, note } = req.body || {};
     const txn = await reviewPendingTransaction({
@@ -1471,7 +1480,7 @@ app.post('/api/bank/transactions/:id/reverse', authenticate, requireRole('bank_o
 // SYSTEM ADMIN ROUTES
 // ==========================================
 
-app.get('/api/admin/overview', authenticate, requireRole('admin'), async (req, res) => {
+app.get('/api/admin/overview', authenticate, requireRole('admin', 'auditor'), async (req, res) => {
   try {
     const integrity = await verifyAccountingIntegrity();
     const dbStatus = await getDbStatus();
@@ -1532,7 +1541,7 @@ app.get('/api/admin/supabase-schema', authenticate, requireRole('admin'), (_req,
   res.json({ schemaSql: getSchemaSqlText() });
 });
 
-app.get('/api/admin/users', authenticate, requireRole('admin'), async (req, res) => {
+app.get('/api/admin/users', authenticate, requireRole('admin', 'auditor'), async (req, res) => {
   try {
     const rawUsers = await store.findMany('users', {}, { orderBy: 'created_at', ascending: false });
     const branches = await store.findMany('branches', {});
@@ -1567,8 +1576,19 @@ app.post('/api/admin/staff', authenticate, requireRole('admin'), async (req, res
     if (!fullName?.trim() || !email?.trim() || !password) {
       return res.status(400).json({ error: 'Full name, email, and password are required' });
     }
-    if (!['bank_teller', 'bank_officer', 'admin'].includes(role)) {
-      return res.status(400).json({ error: 'Role must be bank_teller, bank_officer, or admin' });
+    const allowedStaffRoles = [
+      'bank_teller',
+      'bank_officer',
+      'admin',
+      'branch_manager',
+      'compliance_officer',
+      'fraud_analyst',
+      'treasury_officer',
+      'auditor',
+      'support_agent'
+    ];
+    if (!allowedStaffRoles.includes(role)) {
+      return res.status(400).json({ error: 'Invalid employee role' });
     }
     const normalizedEmail = email.trim().toLowerCase();
     if (await store.findOne('users', { email: normalizedEmail })) {
@@ -1737,11 +1757,16 @@ app.post('/api/admin/interest-batch', authenticate, requireRole('admin'), async 
   }
 });
 
-app.get('/api/admin/audit-logs', authenticate, requireRole('admin'), async (req, res) => {
+app.get('/api/admin/audit-logs', authenticate, requireRole('admin', 'auditor'), async (req, res) => {
   const limit = Math.min(200, Number(req.query.limit) || 100);
   const logs = await store.findMany('audit_logs', {}, { orderBy: 'id', ascending: false, limit });
   res.json({ logs });
 });
+
+// Modular Ecosystem Routers (UPI, FD/RD/Loans/BBPS/Cheques/ATM/Merchants, Risk/Compliance/Treasury/Support)
+app.use('/api/upi', createUpiRouter({ authenticate }));
+app.use('/api/products', createProductsRouter({ authenticate }));
+app.use('/api', createOperationsRouter({ authenticate, requireRole, sanitizeUser }));
 
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found' });
