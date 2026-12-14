@@ -1,14 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Landmark, ShieldCheck, ArrowRightLeft, Building2, UserCheck, Sparkles } from 'lucide-react';
+import { Landmark, ShieldCheck, Building2, UserCheck, Sparkles, Lock, Eye, EyeOff } from 'lucide-react';
 import { apiFetch, CURRENCY_LIST, formatAccountNumber, formatCurrency, toMinorUnits } from '../api';
-
-const DEMO_ACCOUNTS = [
-  { label: 'Customer (Aarav Sharma)', sub: 'INR + USD Accounts • Verified', email: 'aarav@example.in', pass: 'Customer@123' },
-  { label: 'Customer (Priya Nair)', sub: 'Business • Pending RTGS ₹3.5L', email: 'priya@example.in', pass: 'Customer@123' },
-  { label: 'Bank Officer (Ananya)', sub: 'RTGS Approvals, KYC & Freeze', email: 'officer@meridianbank.in', pass: 'Bank@123' },
-  { label: 'Bank Teller (Karthik)', sub: 'Branch Cash Desk & Onboarding', email: 'teller@meridianbank.in', pass: 'Bank@123' },
-  { label: 'System Admin (Rajeshwari)', sub: 'Supabase, FX Rates & GL Audit', email: 'admin@meridianbank.in', pass: 'Admin@123' }
-];
 
 export default function AuthView({ onAuthenticated }) {
   const [mode, setMode] = useState('login');
@@ -16,15 +8,17 @@ export default function AuthView({ onAuthenticated }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const [email, setEmail] = useState('aarav@example.in');
-  const [password, setPassword] = useState('Customer@123');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showRegPassword, setShowRegPassword] = useState(false);
 
   const [regForm, setRegForm] = useState({
     fullName: '',
     email: '',
     password: '',
     phone: '',
-    dob: '1994-05-18',
+    dob: '',
     panNumber: '',
     nationalId: '',
     address: '',
@@ -32,7 +26,7 @@ export default function AuthView({ onAuthenticated }) {
     accountType: 'savings',
     currency: 'INR',
     accountName: '',
-    initialDeposit: '25000'
+    initialDeposit: '0'
   });
 
   const [createdWelcome, setCreatedWelcome] = useState(null);
@@ -43,16 +37,16 @@ export default function AuthView({ onAuthenticated }) {
       .catch(() => {});
   }, []);
 
-  async function handleLogin(e, customEmail, customPass) {
-    if (e) e.preventDefault();
+  async function handleLogin(e) {
+    e.preventDefault();
     setError('');
     setLoading(true);
     try {
       const res = await apiFetch('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({
-          email: customEmail ?? email,
-          password: customPass ?? password
+          email: email.trim(),
+          password
         })
       });
       onAuthenticated(res.token, res.user);
@@ -149,63 +143,64 @@ export default function AuthView({ onAuthenticated }) {
           </div>
           <div>
             <div className="brand-name">Meridian India Core Bank</div>
-            <div className="brand-sub">INR Primary • Multi-Currency • Supabase Ready</div>
+            <div className="brand-sub">Retail • Corporate • Multi-Currency</div>
           </div>
         </div>
 
         <div className="hero-copy" style={{ margin: '34px 0' }}>
-          <h1>Indian Core Banking & Multi-Currency Ledger Simulation.</h1>
+          <h1>Unified Core Banking & Multi-Currency Treasury.</h1>
           <p>
-            Built with <strong>INR (₹)</strong> Indian Lakhs/Crores formatting as the primary currency plus live
-            multi-currency FX support (USD, EUR, GBP, AED, SGD, JPY & more), UPI / IMPS / NEFT / RTGS rails,
-            unique 12-digit account numbers, and Supabase PostgreSQL cloud readiness.
+            Manage <strong>INR (₹)</strong> primary accounts with Indian Lakhs/Crores formatting, instant
+            UPI / IMPS / NEFT / RTGS transfers, 11-currency FX settlements (USD, EUR, GBP, AED, SGD, JPY & more),
+            and Luhn-verified 12-digit accounts from one secure banking portal.
           </p>
 
           <div className="feature-grid">
             <div className="feature-tile">
               <UserCheck size={18} color="#60a5fa" />
-              <h4>Customer Side</h4>
-              <p>Open INR or FX accounts with unique 12-digit numbers, UPI/IMPS/RTGS transfers & RuPay/Visa cards.</p>
+              <h4>Personal & Business</h4>
+              <p>Open INR or FX accounts with instant 12-digit numbers, UPI/IMPS/RTGS transfers & RuPay/Visa cards.</p>
             </div>
             <div className="feature-tile">
               <Building2 size={18} color="#34d399" />
-              <h4>Bank Side</h4>
-              <p>Branch cash deposit/withdrawal desk, KYC & PAN tiering, freeze controls, and RTGS approval queue.</p>
+              <h4>Branch & Treasury Ops</h4>
+              <p>Teller cash desk, KYC & PAN verification, account freeze controls, and high-value RTGS approvals.</p>
             </div>
             <div className="feature-tile">
               <ShieldCheck size={18} color="#a78bfa" />
-              <h4>Admin Side</h4>
-              <p>Per-currency GL audit, FX rate console, Supabase connection monitor, interest batch & audit trail.</p>
+              <h4>Risk, FX & General Ledger</h4>
+              <p>Per-currency double-entry GL audit, treasury FX rate controls, interest batching & full audit trail.</p>
             </div>
           </div>
 
-          <div className="demo-box">
-            <div className="demo-box-title">
-              <span>1-Click Demo Role Sign-In</span>
-              <span className="mono" style={{ fontSize: 11 }}>INR Core Sandbox</span>
+          <div className="trust-box">
+            <div className="trust-box-title">
+              <span>Core Settlement & Security Standards</span>
+              <span className="mono" style={{ fontSize: 11 }}>IFSC: MRID0000001</span>
             </div>
-            <div className="demo-pills">
-              {DEMO_ACCOUNTS.map((demo) => (
-                <button
-                  key={demo.email}
-                  type="button"
-                  className="demo-btn"
-                  disabled={loading}
-                  onClick={() => handleLogin(null, demo.email, demo.pass)}
-                >
-                  <div>
-                    <strong>{demo.label}</strong>
-                    <span>{demo.sub}</span>
-                  </div>
-                  <ArrowRightLeft size={14} color="#94a3b8" />
-                </button>
-              ))}
+            <div className="trust-grid">
+              <div className="trust-item">
+                <strong>24×7 Payment Rails</strong>
+                <span>UPI • IMPS • NEFT • RTGS • SWIFT</span>
+              </div>
+              <div className="trust-item">
+                <strong>Luhn Core Account IDs</strong>
+                <span>12-digit permanent branch-coded numbers</span>
+              </div>
+              <div className="trust-item">
+                <strong>Double-Entry Ledger</strong>
+                <span>Balanced real-time GL & audit logging</span>
+              </div>
+              <div className="trust-item">
+                <strong>Encrypted Sessions</strong>
+                <span>Scrypt credential hashing & token expiry</span>
+              </div>
             </div>
           </div>
         </div>
 
         <div style={{ fontSize: 12, color: '#64748b' }}>
-          INR (₹) Primary • 11 Currencies Supported • Double-Entry Core • Supabase PostgreSQL Ready
+          INR (₹) Primary • 11 Supported Currencies • Real-Time Double-Entry Core Banking
         </div>
       </div>
 
@@ -243,33 +238,46 @@ export default function AuthView({ onAuthenticated }) {
                 <input
                   className="input"
                   type="email"
+                  autoComplete="email"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@example.in"
+                  placeholder="name@domain.in"
                 />
               </div>
 
               <div className="field">
                 <label>Password</label>
-                <input
-                  className="input"
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter password"
-                />
+                <div className="password-wrap">
+                  <input
+                    className="input"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                  />
+                  <button
+                    type="button"
+                    className="password-toggle"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => setShowPassword((v) => !v)}
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
               </div>
 
               <button className="btn btn-primary" style={{ width: '100%', padding: 11 }} disabled={loading}>
                 {loading ? 'Authenticating...' : 'Sign In to Portal'}
               </button>
 
-              <div className="alert alert-info" style={{ marginTop: 16, marginBottom: 0, fontSize: 12.5 }}>
+              <div className="security-note">
+                <Lock size={14} style={{ flexShrink: 0, marginTop: 2 }} />
                 <span>
-                  Use the 1-click demo buttons on the left to explore <strong>Customer</strong>,{' '}
-                  <strong>Bank Officer / Teller</strong>, and <strong>System Admin</strong> portals.
+                  Protected with TLS encryption and hashed session tokens. Never share your password, PIN, or
+                  account credentials with anyone.
                 </span>
               </div>
             </form>
@@ -302,14 +310,26 @@ export default function AuthView({ onAuthenticated }) {
               <div className="form-grid">
                 <div className="field">
                   <label>Password (min 6 chars) *</label>
-                  <input
-                    className="input"
-                    type="password"
-                    required
-                    minLength={6}
-                    value={regForm.password}
-                    onChange={(e) => setRegForm({ ...regForm, password: e.target.value })}
-                  />
+                  <div className="password-wrap">
+                    <input
+                      className="input"
+                      type={showRegPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      required
+                      minLength={6}
+                      value={regForm.password}
+                      onChange={(e) => setRegForm({ ...regForm, password: e.target.value })}
+                      placeholder="Create a strong password"
+                    />
+                    <button
+                      type="button"
+                      className="password-toggle"
+                      aria-label={showRegPassword ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowRegPassword((v) => !v)}
+                    >
+                      {showRegPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
                 </div>
                 <div className="field">
                   <label>Mobile Number</label>

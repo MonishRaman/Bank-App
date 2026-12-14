@@ -260,7 +260,7 @@ export default function BankPortal({
               <div className="kpi-meta">NPCI Clearing: <span className="mono">{showConverted(extClearingInr)}</span></div>
             </div>
             <div className="kpi-card">
-              <div className="kpi-label">RTGS / Compliance Queue</div>
+              <div className="kpi-label">Compliance Approval Queue</div>
               <div className="kpi-value mono" style={{ color: overview.summary.pendingTransfersCount > 0 ? 'var(--amber)' : 'var(--text)' }}>
                 {overview.summary.pendingTransfersCount}
               </div>
@@ -559,7 +559,7 @@ export default function BankPortal({
         <div className="panel">
           <div className="panel-header">
             <h3 className="panel-title">
-              <ShieldAlert size={18} color="#d97706" /> High-Value RTGS & Compliance Queue
+              <ShieldAlert size={18} color="#d97706" /> High-Value Transfer & Compliance Queue
             </h3>
             <span className="badge badge-amber">{overview.pendingTransfers.length} Pending</span>
           </div>
@@ -583,6 +583,7 @@ export default function BankPortal({
                         <span className="badge badge-amber" style={{ marginRight: 8 }}>
                           <Clock size={12} /> Held for Officer Review
                         </span>
+                        <span className="badge badge-slate" style={{ marginRight: 8 }}>{t.rail}</span>
                         <span className="mono" style={{ fontWeight: 700 }}>{t.reference_id}</span>
                         <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 4 }}>
                           Submitted {formatDateTime(t.created_at)} • {t.description}

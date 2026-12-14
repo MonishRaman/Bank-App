@@ -93,7 +93,7 @@ async function ensureCurrencyVaultAccount(txStore, currency) {
   return acc;
 }
 
-export async function getTodayTransferTotalCents(txStore, accountId) {
+export async function getTodayTransferTotalCents(txStore, accountId, { rail = null } = {}) {
   const todayPrefix = new Date().toISOString().slice(0, 10);
   const txns = await txStore.findMany('transactions', { from_account_id: accountId });
   let sum = 0;
@@ -101,6 +101,7 @@ export async function getTodayTransferTotalCents(txStore, accountId) {
     if (
       ['completed', 'pending_review'].includes(t.status) &&
       ['internal_transfer', 'wire_transfer', 'fx_transfer', 'withdrawal'].includes(t.type) &&
+      (!rail || t.rail === rail) &&
       String(t.created_at).startsWith(todayPrefix)
     ) {
       sum += Number(t.amount_cents || 0);
@@ -215,6 +216,7 @@ export async function transferMoney({ actorUser, fromAccountId, toAccountNumber,
 
     const isCrossCurrency = fromAcc.currency !== toAcc.currency;
     const isWireOrRtgs = rail === 'RTGS' || rail === 'WIRE' || rail === 'SWIFT';
+    const normalizedRail = isCrossCurrency ? 'SWIFT_FX' : rail || 'IMPS';
     const feeCents = isWireOrRtgs
       ? convertMinor(settings.wireFeeCents, 'INR', fromAcc.currency, fxMap)
       : 0;
@@ -226,10 +228,15 @@ export async function transferMoney({ actorUser, fromAccountId, toAccountNumber,
       );
     }
 
-    const todayUsed = await getTodayTransferTotalCents(tx, fromAcc.id);
-    if (todayUsed + amountCents > Number(fromAcc.daily_limit_cents)) {
-      const remaining = Math.max(0, Number(fromAcc.daily_limit_cents) - todayUsed);
-      throw new Error(`Daily transfer limit exceeded. Remaining allowance: ${formatMoney(remaining, fromAcc.currency)}`);
+    if (normalizedRail === 'UPI') {
+      const upiLimitCents = convertMinor(settings.defaultDailyLimitCents, 'INR', fromAcc.currency, fxMap);
+      const todayUpiUsed = await getTodayTransferTotalCents(tx, fromAcc.id, { rail: 'UPI' });
+      if (todayUpiUsed + amountCents > upiLimitCents) {
+        const remaining = Math.max(0, upiLimitCents - todayUpiUsed);
+        throw new Error(
+          `UPI daily limit of ${formatMoney(upiLimitCents, fromAcc.currency)} exceeded. Remaining UPI allowance: ${formatMoney(remaining, fromAcc.currency)}. Use IMPS, NEFT, or RTGS for larger transfers.`
+        );
+      }
     }
 
     const targetAmountCents = isCrossCurrency
@@ -250,7 +257,6 @@ export async function transferMoney({ actorUser, fromAccountId, toAccountNumber,
     const status = requiresOfficerReview ? 'pending_review' : 'completed';
 
     const txnType = isCrossCurrency ? 'fx_transfer' : isWireOrRtgs ? 'wire_transfer' : 'internal_transfer';
-    const normalizedRail = isCrossCurrency ? 'SWIFT_FX' : rail || 'IMPS';
     const now = new Date().toISOString();
     const referenceId = generateReferenceId(isCrossCurrency ? 'FXT' : isWireOrRtgs ? 'RTG' : 'TXN');
     const finalDesc =

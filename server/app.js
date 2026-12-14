@@ -28,7 +28,7 @@ import {
   runMonthlyInterestBatch,
   verifyAccountingIntegrity
 } from './bankingEngine.js';
-import { CURRENCY_LIST, getCurrencyMeta } from '../shared/currencies.js';
+import { CURRENCY_LIST, getCurrencyMeta, convertMinor } from '../shared/currencies.js';
 
 const MODULE_DIR = import.meta.url ? path.dirname(fileURLToPath(import.meta.url)) : process.cwd();
 
@@ -372,10 +372,15 @@ app.get('/api/customer/dashboard', authenticate, async (req, res) => {
     const branches = await store.findMany('branches', {});
     const branchById = new Map(branches.map((b) => [b.id, b]));
 
+    const settings = await getSettingsMap(store);
+    const { map: ratesToInr } = await getFxRatesMap(store);
+
     const accounts = [];
     for (const acc of rawAccounts) {
       const b = branchById.get(acc.branch_id);
       const dailyUsed = await getTodayTransferTotalCents(store, acc.id);
+      const upiUsed = await getTodayTransferTotalCents(store, acc.id, { rail: 'UPI' });
+      const upiLimitCents = convertMinor(settings.defaultDailyLimitCents, 'INR', acc.currency, ratesToInr);
       accounts.push({
         ...acc,
         branch_code: b?.code || '01',
@@ -383,7 +388,9 @@ app.get('/api/customer/dashboard', authenticate, async (req, res) => {
         ifsc_code: b?.ifsc_code || 'MRID0000001',
         routing_number: b?.routing_number || 'MRID0000001',
         swift_code: b?.swift_code || 'MRIDINBBMUM',
-        daily_used_cents: dailyUsed
+        daily_used_cents: dailyUsed,
+        upi_used_cents: upiUsed,
+        upi_limit_cents: upiLimitCents
       });
     }
 
@@ -409,9 +416,6 @@ app.get('/api/customer/dashboard', authenticate, async (req, res) => {
       transactions = await enrichTransactionsList(mine);
     }
 
-    const settings = await getSettingsMap(store);
-    const { map: ratesToInr } = await getFxRatesMap(store);
-
     res.json({
       accounts,
       cards,
@@ -420,6 +424,7 @@ app.get('/api/customer/dashboard', authenticate, async (req, res) => {
       ratesToInr,
       settings: {
         primaryCurrency: settings.primaryCurrency,
+        defaultDailyLimitCents: settings.defaultDailyLimitCents,
         highValueThresholdCents: settings.highValueThresholdCents,
         wireFeeCents: settings.wireFeeCents,
         savingsApyBps: settings.savingsApyBps

@@ -34,7 +34,7 @@ const PORTAL_NAV = {
   bank: [
     { id: 'overview', label: 'Treasury & GL Overview', icon: LayoutDashboard },
     { id: 'teller', label: 'Teller Cash Desk', icon: Banknote },
-    { id: 'approvals', label: 'RTGS Approval Queue', icon: ShieldAlert, badgeKey: 'pending' },
+    { id: 'approvals', label: 'Approval Queue', icon: ShieldAlert, badgeKey: 'pending' },
     { id: 'customers', label: 'Customers & KYC', icon: Users },
     { id: 'transactions', label: 'All Bank Transactions', icon: FileText }
   ],
@@ -220,7 +220,7 @@ export default function App() {
             style={{ width: '100%', background: 'rgba(255,255,255,0.06)', color: '#e2e8f0', borderColor: 'rgba(255,255,255,0.14)' }}
             onClick={handleLogout}
           >
-            <LogOut size={14} /> Switch Role / Sign Out
+            <LogOut size={14} /> Sign Out
           </button>
         </div>
       </aside>

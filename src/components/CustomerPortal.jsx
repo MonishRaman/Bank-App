@@ -318,6 +318,9 @@ export default function CustomerPortal({
     : trMinor;
 
   const wireFeeInFromCur = convertMinor(settings.wireFeeCents, 'INR', trFromCur, ratesToInr);
+  const upiLimitInFromCur = selectedTrFrom?.upi_limit_cents ?? convertMinor(settings.defaultDailyLimitCents || 10000000, 'INR', trFromCur, ratesToInr);
+  const upiUsedInFromCur = selectedTrFrom?.upi_used_cents ?? 0;
+  const upiRemainingInFromCur = Math.max(0, upiLimitInFromCur - upiUsedInFromCur);
 
   const filteredTxns = transactions.filter((t) => {
     if (txStatusFilter !== 'all' && t.status !== txStatusFilter) return false;
@@ -490,7 +493,9 @@ export default function CustomerPortal({
 
           <div className="accounts-grid">
             {accounts.map((acc) => {
-              const limitPct = Math.min(100, Math.round((acc.daily_used_cents / Math.max(1, acc.daily_limit_cents)) * 100));
+              const upiLimit = acc.upi_limit_cents || acc.daily_limit_cents;
+              const upiUsed = acc.upi_used_cents ?? 0;
+              const limitPct = Math.min(100, Math.round((upiUsed / Math.max(1, upiLimit)) * 100));
               const accShort = formatIndianShort(acc.balance_cents, acc.currency);
               const convertedView =
                 acc.currency !== displayCurrency
@@ -550,9 +555,9 @@ export default function CustomerPortal({
 
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 5 }}>
-                      <span>Daily Limit Used</span>
+                      <span>Daily UPI Limit Used</span>
                       <span className="mono">
-                        {formatCurrency(acc.daily_used_cents, acc.currency, numberSystem)} / {formatCurrency(acc.daily_limit_cents, acc.currency, numberSystem)}
+                        {formatCurrency(upiUsed, acc.currency, numberSystem)} / {formatCurrency(upiLimit, acc.currency, numberSystem)}
                       </span>
                     </div>
                     <div className="progress-track">
@@ -828,7 +833,7 @@ export default function CustomerPortal({
                     <label>Transfer Rail</label>
                     <select className="select" value={trRail} onChange={(e) => setTrRail(e.target.value)}>
                       <option value="IMPS">IMPS Instant (₹0 Fee)</option>
-                      <option value="UPI">UPI Account Transfer (₹0 Fee)</option>
+                      <option value="UPI">UPI Account Transfer (₹0 Fee • Max {formatCurrency(upiLimitInFromCur, trFromCur, numberSystem)}/day)</option>
                       <option value="NEFT">NEFT Clearing (₹0 Fee)</option>
                       <option value="RTGS">RTGS Priority ({formatCurrency(wireFeeInFromCur, trFromCur, numberSystem)} Fee)</option>
                       <option value="SWIFT">SWIFT Cross-Border ({formatCurrency(wireFeeInFromCur, trFromCur, numberSystem)} Fee)</option>
@@ -857,6 +862,16 @@ export default function CustomerPortal({
                     placeholder="e.g. Vendor payment or Family remittance"
                   />
                 </div>
+
+                {trRail === 'UPI' && !isCrossFxTransfer && (
+                  <div className={`alert ${trMinor > upiRemainingInFromCur ? 'alert-error' : 'alert-info'}`} style={{ fontSize: 12.5 }}>
+                    <span>
+                      <strong>UPI Daily Cap:</strong> Max {formatCurrency(upiLimitInFromCur, trFromCur, numberSystem)}/day.
+                      Remaining today: <strong className="mono">{formatCurrency(upiRemainingInFromCur, trFromCur, numberSystem)}</strong>.
+                      {trMinor > upiRemainingInFromCur && ' Switch to IMPS, NEFT, or RTGS for larger transfers.'}
+                    </span>
+                  </div>
+                )}
 
                 {trInrEquiv >= settings.highValueThresholdCents && (
                   <div className="alert alert-warn" style={{ fontSize: 12.5 }}>
